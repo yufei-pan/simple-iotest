@@ -122,9 +122,21 @@ class Process(multiprocessing.Process):
 		check_stopped()
 		super().run()
 
+# how many workers may wait for the manager to answer them, what Python has from 3.11. Before, it was 16: macOS refuses the
+# others (Linux makes them wait), and of 36 workers that write one small file, half ended without their results
+MANAGER_BACKLOG = 128
+
+def prepare_manager():
+	# in the manager process, before it listens
+	end_with_parent()
+	if sys.version_info < (3, 11):
+		listeners = multiprocessing.managers.listener_client
+		listener, client = listeners['pickle']
+		listeners['pickle'] = (lambda address, backlog: listener(address=address, backlog=MANAGER_BACKLOG), client)
+
 def Manager():
 	manager = SyncManager()
-	manager.start(end_with_parent)
+	manager.start(prepare_manager)
 	return manager
 
 def end_processes(processes):
@@ -360,13 +372,22 @@ def make_file_content(file_size, zeros, unique):
 		return bytearray(file_size) if unique else b'\x00' * file_size
 	return almost_urandom(file_size)
 
+def link_makers():
+	# the uids whose links a worker's directory may be: root's, that of the user who runs iotest, and under sudo its
+	# caller's, which sudo itself puts into SUDO_UID
+	uids = {0, os.geteuid()}
+	caller = os.environ.get('SUDO_UID', '')
+	if os.geteuid() == 0 and re.fullmatch('[0-9]+', caller):
+		uids.add(int(caller))
+	return uids
+
 # A test file is always a file of its own, in a folder of its own: iotest writes to a regular file that has no other
 # name, in the worker's own folder, and puts a new file in the place of anything else. The same goes for the result
 # files in -d
 class WorkFolder:
 	# a worker's directory below one of the -d directories, held open: the test files are made in the open folder, and
 	# what a run left is removed from it, by plain names. Each folder on the way is opened in the one above it. One that is
-	# a link is followed when the user or root made the link (worker directories on several disks); anybody else's is an
+	# a link is followed when one of link_makers() made it (worker directories on several disks); anybody else's is an
 	# error. The operations that a pass times go by path, as a program's do, once its worker has opened the folder.
 	# Windows has no such calls: there everything goes by path
 	by_descriptor = os.open in os.supports_dir_fd
@@ -408,25 +429,27 @@ class WorkFolder:
 		try:
 			return os.open(name, self.flags | os.O_NOFOLLOW, dir_fd=self.fd)
 		except OSError as e:
-			if e.errno not in (errno.ENOTDIR, errno.ELOOP) or not stat.S_ISLNK(os.lstat(name, dir_fd=self.fd).st_mode):
+			if e.errno not in (errno.ENOTDIR, errno.ELOOP):
 				raise
-		# a link. It is held open itself, so the one that is followed is the one whose owner was looked at. Without O_PATH
-		# (macOS) that cannot be done
-		if not hasattr(os, 'O_PATH'):
-			raise OSError(errno.ELOOP, f'{name} is a link, which is followed on Linux only. Give its target with -d instead')
-		link = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=self.fd)
+			st = os.lstat(name, dir_fd=self.fd)
+			if not stat.S_ISLNK(st.st_mode):
+				raise
+		# a link. With O_PATH (Linux) it is held open itself, so the one that is followed is the one whose owner was looked
+		# at. macOS has none: there it is opened by its name right after the look (docs/limitations.md)
+		link = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=self.fd) if hasattr(os, 'O_PATH') else None
 		try:
-			st = os.fstat(link)
-			if st.st_uid not in (0, os.geteuid()):
-				# under sudo its caller's (SUDO_UID) neither: a sudo rule may allow this one command only
+			if link is not None:
+				st = os.fstat(link)
+			if st.st_uid not in link_makers():
 				raise OSError(errno.ELOOP, f'{name} is a link that belongs to uid {st.st_uid} and is not followed when uid {os.geteuid()} '
-					f'runs iotest. If it is yours, run chown -h {os.geteuid()} on it, or give its target with -d instead')
+					'runs iotest. Give its target with -d instead')
 			if st.st_nlink > 1:
 				# the second name could be anybody's, where hard links to others' files are allowed
 				raise OSError(errno.ELOOP, f'{name} is a link with a second name, which is not followed. Give its target with -d instead')
-			return os.open(os.readlink('', dir_fd=link), self.flags, dir_fd=self.fd)
+			return os.open(name if link is None else os.readlink('', dir_fd=link), self.flags, dir_fd=self.fd)
 		finally:
-			os.close(link)
+			if link is not None:
+				os.close(link)
 
 	def close(self):
 		if self.fd is not None:

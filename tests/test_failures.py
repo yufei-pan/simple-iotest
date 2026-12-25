@@ -1,5 +1,7 @@
 import math
 import os
+import signal
+import socket
 import sys
 
 import pytest
@@ -171,6 +173,24 @@ def test_dead_comprehensive_worker_fails_every_step(run_main, work_dir):
     result = run_main(["comprehensive"], file_count=2)
     assert {key: len(errors) for key, errors in result["failedOps"].items()} == {
         "write": 2, "move": 2, "stat": 2, "read": 2}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_workers_that_are_done_at_the_same_moment_are_not_refused(iotest_mod):
+    # a manager that does not get to answer: 100 may wait for it. macOS refuses those beyond its queue, and Linux does when
+    # they do not wait
+    manager = iotest_mod.Manager()
+    waiting = [socket.socket(socket.AF_UNIX) for _ in range(100)]
+    try:
+        os.kill(manager._process.pid, signal.SIGSTOP)
+        for connection in waiting:
+            connection.setblocking(False)
+            connection.connect(manager.address)
+    finally:
+        for connection in waiting:
+            connection.close()
+        os.kill(manager._process.pid, signal.SIGCONT)
+        manager.shutdown()
 
 
 @pytest.mark.parametrize("mode", ["read", "random"])

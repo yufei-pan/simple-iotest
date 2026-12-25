@@ -12,7 +12,6 @@ import pytest
 from test_cli import MODULE
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege on Windows")
-needs_o_path = pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="without O_PATH (macOS) no link is followed")
 
 DIED = "worker process exited with code 1 before reporting results"
 
@@ -53,6 +52,17 @@ def somebody_elses_link(iotest_mod, monkeypatch):
             monkeypatch.setattr(iotest_mod.os, "geteuid", lambda: owner + 1)
 
     return _make
+
+
+@pytest.fixture(params=["held open", "by its name"])
+def how_a_link_is_looked_at(request, iotest_mod, monkeypatch):
+    """Linux holds a link open to look at whose it is; macOS, which has no O_PATH, looks at it by its name. Linux can do
+    both, so there these tests run both ways."""
+    if request.param == "by its name":
+        monkeypatch.delattr(os, "O_PATH", raising=False)
+        monkeypatch.setattr(iotest_mod.WorkFolder, "flags", getattr(os, "O_SEARCH", os.O_RDONLY) | os.O_DIRECTORY)
+    elif not hasattr(os, "O_PATH"):
+        pytest.skip("no O_PATH here")
 
 
 def put(kind, path, target):
@@ -125,7 +135,6 @@ def test_a_comprehensive_and_a_simultaneous_run_make_files_of_their_own(run_main
     assert_untouched(other)
 
 
-@needs_o_path
 @pytest.mark.parametrize("modes,relative", [(["write", "read"], False), (["write"], True), (["random"], False), (["index"], False),
                                             (["comprehensive"], False), (["meta"], False)])
 def test_a_workers_folder_may_be_a_link_of_the_users_own(run_main, iotest_mod, work_dir, tmp_path, modes, relative):
@@ -185,6 +194,7 @@ def test_the_tree_of_a_simultaneous_run_is_never_somebody_elses(run_main, work_d
 
 
 @pytest.mark.patches_workers
+@pytest.mark.usefixtures("how_a_link_is_looked_at")
 def test_leftovers_are_removed_from_the_run_s_own_folders_only(iotest_mod, work_dir, tmp_path, away, somebody_elses_link):
     empty = tmp_path / "empty"
     (empty / "meta").mkdir(parents=True)
@@ -206,45 +216,64 @@ def why_refused(iotest_mod, work_dir, link):
         iotest_mod.WorkFolder(str(work_dir), str(link))
     assert refused.value.filename == str(link)
     # the way out that always works
-    assert refused.value.strerror.endswith("ive its target with -d instead")
+    assert refused.value.strerror.endswith(" Give its target with -d instead")
     return refused.value.strerror
 
 
-@needs_o_path
 @pytest.mark.patches_workers
+@pytest.mark.usefixtures("how_a_link_is_looked_at")
 def test_a_refused_link_says_whose_it_is_and_what_to_do(iotest_mod, work_dir, away, somebody_elses_link):
-    # it may well be the user's own, when iotest runs under sudo
     link = work_dir / "0000"
     somebody_elses_link(link, away)
-    runs_as = iotest_mod.os.geteuid()
     said = why_refused(iotest_mod, work_dir, link)
-    assert said.startswith(f"0000 is a link that belongs to uid {os.lstat(str(link)).st_uid} and is not followed when uid {runs_as} runs iotest.")
-    assert f"If it is yours, run chown -h {runs_as} on it, or " in said
+    assert said.startswith(f"0000 is a link that belongs to uid {os.lstat(str(link)).st_uid} and is not followed when "
+                           f"uid {iotest_mod.os.geteuid()} runs iotest.")
 
 
-@needs_o_path
+@pytest.mark.usefixtures("how_a_link_is_looked_at")
 def test_a_link_with_a_second_name_is_refused(iotest_mod, work_dir, away):
     # one of the user's own may have got it from anybody
     link = work_dir / "0000"
     (work_dir / "mine").symlink_to(away)
-    os.link(str(work_dir / "mine"), str(link), follow_symlinks=False)
+    try:
+        os.link(str(work_dir / "mine"), str(link), follow_symlinks=False)
+    except OSError as e:
+        pytest.skip(f"a link gets no second name here: {e}")
     assert why_refused(iotest_mod, work_dir, link).startswith("0000 is a link with a second name, which is not followed.")
 
 
-def test_without_o_path_every_link_is_refused(iotest_mod, work_dir, away, monkeypatch):
-    # macOS, or as if it were
-    monkeypatch.delattr(os, "O_PATH", raising=False)
-    monkeypatch.setattr(iotest_mod.WorkFolder, "flags", getattr(os, "O_SEARCH", os.O_RDONLY) | os.O_DIRECTORY)
-    link = work_dir / "0000"
-    link.symlink_to(away)
-    assert why_refused(iotest_mod, work_dir, link).startswith("0000 is a link, which is followed on Linux only.")
-    # what is no folder at all is no link either
+@pytest.mark.usefixtures("how_a_link_is_looked_at")
+def test_the_users_own_link_is_followed_and_a_file_is_no_link(iotest_mod, work_dir, away):
+    (work_dir / "0000").symlink_to(away)
+    with iotest_mod.WorkFolder(str(work_dir), str(work_dir / "0000" / "meta")) as folder:
+        assert sorted(folder.names()) == ["meta_1", "meta_2"]
     (work_dir / "0001").write_text("")
     with pytest.raises(NotADirectoryError):
         iotest_mod.WorkFolder(str(work_dir), str(work_dir / "0001"))
 
 
-@needs_o_path
+@pytest.mark.usefixtures("how_a_link_is_looked_at")
+def test_under_sudo_the_link_of_its_caller_is_followed(iotest_mod, work_dir, away, monkeypatch):
+    link = work_dir / "0000"
+    link.symlink_to(away)
+    if os.geteuid() == 0:
+        os.lchown(str(link), 65534, 65534)
+    owner = os.lstat(str(link)).st_uid
+
+    def runs(as_uid, sudo_uid):
+        monkeypatch.setattr(iotest_mod.os, "geteuid", lambda: as_uid)
+        monkeypatch.setenv("SUDO_UID", sudo_uid)
+
+    runs(0, str(owner))
+    with iotest_mod.WorkFolder(str(work_dir), str(link)) as folder:
+        assert "temp_1.bin" in folder.names()
+    # nobody else's, not when it is no number, and not when sudo runs iotest as another user than root
+    for as_uid, sudo_uid in ((0, str(owner + 1)), (0, ""), (0, f"{owner}x"), (0, f"-{owner}"), (owner + 1, str(owner))):
+        runs(as_uid, sudo_uid)
+        assert f"is not followed when uid {as_uid} runs iotest." in why_refused(iotest_mod, work_dir, link)
+
+
+@pytest.mark.usefixtures("how_a_link_is_looked_at")
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() != 0, reason="only root makes a link of root's")
 def test_a_link_of_roots_is_followed_whoever_runs_iotest(iotest_mod, work_dir, away, monkeypatch):
     (work_dir / "0000").symlink_to(away)

@@ -2,6 +2,13 @@
 
 Approved known limitations and deferrals. Reviewers: read this first, and don't raise these again.
 
+### On macOS a linked worker directory is looked at and then opened, in two steps
+- Kind: known limitation
+- What the operator sees: nothing. As on Linux, iotest follows the link when root or the user who runs iotest (or called `sudo`) made it. If the link is changed in the moment between the two steps, iotest works where the new one leads. 3.72.0 followed every link. Several `-d` in place of links avoid it.
+- Why: Python on macOS cannot hold a link itself open, as it can on Linux.
+- Revisit when: Python can do that on macOS, or somebody needs linked worker directories there in a `-d` that others can write in.
+- Approved: 2026-12-25, chief's decisions C1362 and C1363 (not the user's words; the user may reverse them): links are followed on macOS as on Linux, and what is left is a known limitation. Undo: "follow another user's link on macOS too, with one warning line".
+
 ### Where fsync does nothing, figures are those of memory
 - Kind: deferred
 - What the operator sees: on an overlay mounted `volatile` (the root of some containers), `write` figures, and the `read` figures of `comprehensive`, are far above what the disk does, with no warning.
@@ -22,7 +29,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### Tuned `simultaneous` writes its read files before the memory check
 - Kind: deferred
-- What the operator sees: `-wtpt`/`-rtpt` with `simultaneous` and files too large for the memory starts `-pc` minus 1 writing processes with no warning. They may swap or be killed, and the run then exits 1. 3.72.0 does the same.
+- What the operator sees: `-wtpt`/`-rtpt` with `simultaneous` and files too large for the memory starts `-pc` minus 1 writing processes with no warning. They may swap, and when one is killed the run exits 1. 3.72.0 does the same.
 - Why: the tuner lays the files out before its first attempt, and the memory check is part of an attempt.
 - Revisit when: the next version. Check once, before the layout.
 

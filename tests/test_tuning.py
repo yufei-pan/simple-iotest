@@ -415,6 +415,15 @@ def test_simul_tuning_shares_out_the_workers_that_a_memory_cut_left(iotest_mod, 
     assert final_setting(finalized) == setting
 
 
+def test_simul_tuning_gives_up_when_a_memory_cut_runs_the_same_workers_again(iotest_mod, work_dir, rec_tl, monkeypatch):
+    # asked for all 36 it runs the 10 that there is memory for once more: another attempt would only do the same
+    _stub_simul(iotest_mod, monkeypatch, {"write": 1, "read": 1}, process_count=10)
+    with pytest.raises(SystemExit) as exit_info:
+        _call_simul(iotest_mod, work_dir, rec_tl, 10**15, None, process_count=36)
+    assert exit_info.value.code == 1
+    assert sum(m.startswith("tpt attempt") for m in rec_tl.printed) == 2
+
+
 def test_simul_tuning_cannot_measure_exits(iotest_mod, work_dir, rec_tl, monkeypatch):
     _stub_simul(iotest_mod, monkeypatch, {"write": None, "read": None})
     with pytest.raises(SystemExit) as ei:
