@@ -1,6 +1,7 @@
 import json
 import os
 import struct
+import types
 import zlib
 from pathlib import Path
 
@@ -64,15 +65,91 @@ def test_the_trailer_is_the_crc_of_the_bytes_before_it(iotest_mod, tmp_path, blo
 
 
 @pytest.mark.parametrize("block_size", [None, 300])
-@pytest.mark.parametrize("modes", [["write", "read"], ["read"], ["random"], ["comprehensive"]])
+@pytest.mark.parametrize("modes", [["write", "read"], ["random"], ["random", "read"], ["comprehensive"], ["comprehensive", "read"]])
 def test_every_mode_writes_and_checks_the_trailer(run_main, iotest_mod, work_dir, modes, block_size):
-    # ["read"] on an empty directory recreates its files before reading them
     result = run_main(modes, process_count=2, file_count=2, file_size=1024, zeros=False, verify=True,
         block_size=block_size)
     assert iotest_mod.total_failed_ops(result) == 0
     for path in work_dir.glob("*/*.bin"):
         data = path.read_bytes()
         assert len(data) == 1024 and stored_crc(data) == computed_crc(data), path
+
+
+def damage(work_dir):
+    # of the 6 files of 2 workers: one cut short, one emptied, one gone; returns those that are left, as they are
+    os.truncate(str(work_dir / "0000" / "temp_1.bin"), 500)
+    os.truncate(str(work_dir / "0000" / "temp_2.bin"), 0)
+    (work_dir / "0001" / "temp_3.bin").unlink()
+    return {p: p.read_bytes() for p in work_dir.glob("*/*.bin")}
+
+
+def test_a_verified_read_reports_files_that_are_gone_or_cut_short(run_main, iotest_mod, work_dir):
+    run_main(["write"], process_count=2, file_count=3, verify=True)
+    left = damage(work_dir)
+    assert len(left) == 5
+    # a second read pass finds them as they were: nothing is written in their place
+    result = run_main(["read", "read"], process_count=2, file_count=3, verify=True)
+    for key in ("read_1", "read_2"):
+        assert sorted(result["failedOps"][key]) == [f"{work_dir / name} is missing or not 1024 bytes" for name in (
+            Path("0000", "temp_1.bin"), Path("0000", "temp_2.bin"), Path("0001", "temp_3.bin"))]
+        assert len(result["outResults"][key]) == 3
+    assert {p: p.read_bytes() for p in work_dir.glob("*/*.bin")} == left
+
+
+def test_a_verified_read_of_a_damaged_file_needs_no_free_space(run_main, iotest_mod, work_dir, monkeypatch):
+    run_main(["write"], verify=True)
+    (work_dir / "0000" / "temp_1.bin").unlink()
+    monkeypatch.setattr(iotest_mod.shutil, "disk_usage", lambda path: types.SimpleNamespace(total=0, used=0, free=0))
+    result = run_main(["read"], verify=True)
+    assert len(result["failedOps"]["read"]) == 1
+
+
+def test_a_read_without_verify_still_writes_what_is_missing(run_main, iotest_mod, work_dir):
+    # the control: a benchmark of reads, whatever was there before
+    run_main(["write"], process_count=2, file_count=3)
+    damage(work_dir)
+    result = run_main(["read"], process_count=2, file_count=3)
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert [p.stat().st_size for p in work_dir.glob("*/*.bin")] == [1024] * 6
+
+
+@pytest.mark.patches_workers
+@pytest.mark.parametrize("size_before", [None, 512, 2048])
+def test_a_verified_random_pass_has_its_files_whatever_was_there(run_main, iotest_mod, work_dir, monkeypatch, size_before):
+    # it writes as well as reads, so it checks its own files, not an earlier run's: one of another size (a run at another
+    # -fs left it) is written anew before the pass, like a missing one. It only reads here
+    monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: 0)
+    if size_before:
+        run_main(["write"], process_count=2, file_count=3, file_size=size_before, verify=True)
+    result = run_main(["random"], process_count=2, file_count=3, verify=True)
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert len(result["outResults"]["random_read"]) == 6
+
+
+@pytest.mark.patches_workers
+def test_a_random_pass_after_a_verified_read_has_its_files(run_main, iotest_mod, monkeypatch):
+    # the read reports what is not there and writes nothing; the pass after it needs the files all the same. It only reads here
+    monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: 0)
+    result = run_main(["read", "random"], process_count=2, file_count=4, verify=True)
+    assert {key: len(errors) for key, errors in result["failedOps"].items() if errors} == {"read": 8}
+    assert len(result["outResults"]["random_read"]) == 8
+
+
+@pytest.mark.patches_workers
+def test_a_file_cut_short_between_its_write_and_its_read_fails_the_read(run_main, iotest_mod, work_dir, monkeypatch):
+    real = iotest_mod.move_file
+
+    def cutting_move(src, dst, quiet=False):
+        moved = real(src, dst, quiet=quiet)
+        if src.endswith("temp_2.bin"):
+            os.truncate(dst, 100)
+        return moved
+
+    monkeypatch.setattr(iotest_mod, "move_file", cutting_move)
+    result = run_main(["comprehensive"], file_count=3, verify=True)
+    assert len(result["outResults"]["read"]) == 2
+    (error,) = result["failedOps"]["read"]
+    assert error == f"{work_dir / '0000' / 'temp_2.bin'}.moved is missing or not 1024 bytes"
 
 
 @pytest.mark.parametrize("block_size", [None, 300])
@@ -186,7 +263,7 @@ def test_simultaneous_tuning_lays_out_with_verify(iotest_mod, work_dir, rec_tl, 
         seen.append(args[-1])
         raise Stop
 
-    monkeypatch.setattr(iotest_mod, "run_simultaneous_layout", spy)
+    monkeypatch.setattr(iotest_mod, "run_layout", spy)
     options = iotest_mod.RunOptions(file_size=8192, file_count=1, process_count=2, directories=str(work_dir),
         modes=["simultaneous"], no_report=True, benchmark_time=1, verify=True)
     with pytest.raises(Stop):
@@ -246,7 +323,7 @@ def test_comprehensive_passes_verify_to_its_read(run_main, iotest_mod, monkeypat
 
 @pytest.mark.patches_workers
 def test_simultaneous_readers_detect_a_flipped_layout_byte(run_main, iotest_mod, work_dir, monkeypatch):
-    real = iotest_mod.layout_read_worker
+    real = iotest_mod.layout_worker
 
     def corrupting(file_count, file_size, base_directory, run_id, counter, *args, **kwargs):
         real(file_count, file_size, base_directory, run_id, counter, *args, **kwargs)
@@ -254,7 +331,7 @@ def test_simultaneous_readers_detect_a_flipped_layout_byte(run_main, iotest_mod,
         for name in sorted(os.listdir(worker_dir)):
             flip(Path(worker_dir) / name, 0)
 
-    monkeypatch.setattr(iotest_mod, "layout_read_worker", corrupting)
+    monkeypatch.setattr(iotest_mod, "layout_worker", corrupting)
     result = run_main(["simultaneous"], process_count=2, file_count=2, file_size=1024, verify=True)
     failed = [e for errors in result["failedOps"].values() for e in errors]
     assert failed and all("CRC-32 mismatch" in e for e in failed)

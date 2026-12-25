@@ -1,6 +1,7 @@
 import os
 import re
 import tracemalloc
+import time
 import types
 
 import pytest
@@ -72,14 +73,14 @@ def test_f_nocache_is_skipped_without_the_constant(iotest_mod, tmp_path, monkeyp
 def test_late_worker_is_recorded(iotest_mod, work_dir):
     late = []
     start = iotest_mod.shared_clock() - 5
-    iotest_mod.worker(1, 1024, str(work_dir), [], "write", "0", True, True, start, False, False, late)
+    iotest_mod.worker(1, 1024, str(work_dir), [], "write", "0", True, True, start, False, late)
     assert len(late) == 1 and late[0] >= 5
 
 
 def test_punctual_worker_is_not_recorded(iotest_mod, work_dir):
     late = []
     start = iotest_mod.shared_clock() + 0.3
-    iotest_mod.worker(1, 1024, str(work_dir), [], "write", "0", True, True, start, False, False, late)
+    iotest_mod.worker(1, 1024, str(work_dir), [], "write", "0", True, True, start, False, late)
     assert late == []
 
 
@@ -104,6 +105,8 @@ def test_late_start_is_reported_and_warned(run_main, rec_tl, iotest_mod, monkeyp
     assert len(line) == 1
     assert "Late starts:           \t2 of 2 workers, up to " in line[0]
     assert " s late (sync figures include the delay)" in line[0]
+    # and they do
+    assert result["totalTime"]["write"] > longest
     assert len([m for m in rec_tl.logged if "started late" in m]) == 1
 
 
@@ -173,6 +176,8 @@ def test_random_mode_dead_worker_failures_go_under_random(run_main, iotest_mod, 
     assert list(result["outResults"]) == ["random"]
     assert len(result["failedOps"]["random"]) == 2
     assert result["late_starts"] == {"random": (0, 0.0)}
+    # nobody was left to say when the pass was over
+    assert result["totalTime"] == {}
 
 
 def test_comprehensive_sections_carry_the_estimate_note(run_main, rec_tl):
@@ -184,27 +189,78 @@ def test_comprehensive_sections_carry_the_estimate_note(run_main, rec_tl):
     assert note + "\n" + "-" * 80 in text
 
 
+@pytest.mark.patches_workers
 def test_comprehensive_splits_the_pass_time_by_op_time(run_main, iotest_mod, monkeypatch):
-    # write, move, stat and read share the pass's wall time in proportion to their op time. The parent's clock jumps
-    # 1000 s once a pass's workers have been started, so the wall time is 1000 s plus what the pass really took,
-    # which is less than the whole run took
-    real_start, real_perf, jump = iotest_mod.start_processes, iotest_mod.time.perf_counter, [0]
-    monkeypatch.setattr(iotest_mod.time, "perf_counter", lambda: real_perf() + jump[0])
-
-    def start(processes):
-        real_start(processes)
-        jump[0] += 1000
-
-    monkeypatch.setattr(iotest_mod, "start_processes", start)
-    began = real_perf()
+    # write, move, stat and read share the pass's wall time in proportion to their op time: the worker says that it
+    # was done 1000 s after the pass's start
+    real = iotest_mod.results_record
+    monkeypatch.setattr(iotest_mod, "results_record", lambda samples, kinds=None, ended=None: real(samples, kinds, 1000.0))
     result = run_main(["comprehensive"], file_count=4)
-    run_time = real_perf() - began
     keys = ("write", "move", "stat", "read")
     op_time = {key: sum(result["outResults"][key]) for key in keys}
-    pass_time = sum(result["totalTime"][key] for key in keys)
-    assert 1000 <= pass_time <= 1000 + run_time
     for key in keys:
-        assert result["totalTime"][key] == pytest.approx(pass_time * op_time[key] / sum(op_time.values()))
+        assert result["totalTime"][key] == pytest.approx(1000 * op_time[key] / sum(op_time.values()))
+
+
+@pytest.mark.patches_workers
+@pytest.mark.parametrize("slow,fast", [("write", "read"), ("read", "write")])
+def test_each_simultaneous_role_is_timed_to_its_own_last_op(run_main, iotest_mod, monkeypatch, slow, fast):
+    # the writers' files take far longer than the readers' (or the other way round): the sync figures of the role
+    # that is done first are over its own time, not over the other's
+    helper = {"write": "create_file", "read": "read_file"}[slow]
+    real = getattr(iotest_mod, helper)
+
+    def slowed(file_name, *args, **kwargs):
+        if os.path.basename(file_name).startswith(slow):
+            time.sleep(0.5)
+        return real(file_name, *args, **kwargs)
+
+    result = run_main(["simultaneous"], process_count=2, file_count=1)
+    assert iotest_mod.total_failed_ops(result) == 0
+    monkeypatch.setattr(iotest_mod, helper, slowed)
+    result = run_main(["simultaneous"], process_count=2, file_count=4)
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert result["totalTime"][slow] >= 2
+    assert result["totalTime"][fast] < 1
+
+
+@pytest.mark.patches_workers
+@pytest.mark.parametrize("modes,process_count", [(["write", "read", "random", "index"], 1), (["comprehensive"], 1),
+                                                 (["meta"], 1), (["simultaneous"], 2)])
+def test_what_a_worker_does_after_its_last_op_is_not_in_the_pass_time(run_main, iotest_mod, monkeypatch, modes, process_count):
+    # handing the results over and leaving take time too (more on a busy host): no figure counts it
+    real = iotest_mod.worker
+
+    def worker(*args, **kwargs):
+        real(*args, **kwargs)
+        time.sleep(1)
+
+    monkeypatch.setattr(iotest_mod, "worker", worker)
+    result = run_main(modes, process_count=process_count, file_count=2)
+    assert iotest_mod.total_failed_ops(result) == 0
+    # comprehensive's four keys share one pass's time
+    times = result["totalTime"]
+    longest = sum(times.values()) if modes == ["comprehensive"] else max(times.values())
+    assert 0 < longest < 1
+
+
+@pytest.mark.patches_workers
+@pytest.mark.parametrize("modes,key", [(["read"], "read"), (["random"], "random_read"), (["comprehensive", "read"], "read_2")])
+def test_no_figure_counts_the_writing_of_files_a_read_did_not_find(run_main, iotest_mod, monkeypatch, modes, key):
+    # a new directory (or one a comprehensive pass has emptied): the files are laid out before the pass's clock
+    # starts, however long that takes. random only reads here
+    real = iotest_mod.create_file
+
+    def slow(*args, **kwargs):
+        time.sleep(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(iotest_mod, "create_file", slow)
+    monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: 0)
+    result = run_main(modes, file_count=2)
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert len(result["outResults"][key]) == 2
+    assert 0 < result["totalTime"][key] < 1
 
 
 def test_plain_write_pass_has_no_estimate_note(run_main, rec_tl):
@@ -266,8 +322,8 @@ def test_alloc_speed_sample_is_at_most_64_mib(iotest_mod):
 
 @pytest.mark.parametrize("prepared", [True, False])
 def test_start_delay_covers_read_buffer_allocation(run_main, iotest_mod, monkeypatch, rec_tl, prepared):
-    # 100 KiB/s: 2 workers x 1 KiB buffers take 2 KiB / (2 x 100 KiB/s) = 0.01 s, plus the margin. Read-only
-    # runs with every file in place skip the generation benchmark, and the delay was 0.005 x pc + 1 s
+    # 100 KiB/s: 2 workers x 1 KiB buffers take 2 KiB / (2 x 100 KiB/s) = 0.01 s, plus the margin. Read workers
+    # generate nothing, whether the files are there or a layout pass writes them first
     if prepared:
         run_main(["write"], process_count=2)
     sizes = []
@@ -278,12 +334,7 @@ def test_start_delay_covers_read_buffer_allocation(run_main, iotest_mod, monkeyp
     assert f"Read buffer alloc time:\t{alloc:.4f} s" in rec_tl.printed
     delays = [line for line in rec_tl.printed if line.startswith("Process start delay:")]
     (delay,) = delays
-    gen = 0.0
-    if not prepared:
-        # the workers recreate the files, so they also generate content first
-        (gen_line,) = [line for line in rec_tl.printed if line.startswith("Gen time calculated:")]
-        gen = float(gen_line.split("\t")[1].split()[0])
-    assert float(delay.split("\t")[1].split()[0]) == pytest.approx(0.005 * 2 + 1 + gen + alloc, abs=2e-4)
+    assert float(delay.split("\t")[1].split()[0]) == pytest.approx(0.005 * 2 + 1 + alloc, abs=2e-4)
 
 
 def test_write_runs_add_no_read_buffer_allocation(run_main, iotest_mod, monkeypatch, rec_tl):
@@ -294,7 +345,7 @@ def test_write_runs_add_no_read_buffer_allocation(run_main, iotest_mod, monkeypa
 
 
 def test_simultaneous_reader_allocates_its_buffer_before_the_start_barrier(iotest_mod, work_dir, rec_tl, monkeypatch):
-    iotest_mod.run_simultaneous_layout(1, 4096, [str(work_dir)], "t", 1, True, True, rec_tl)
+    iotest_mod.run_layout(1, 4096, [str(work_dir)], "t", [0], True, True, rec_tl)
     made_at = []
     real = bytearray
 
@@ -319,7 +370,7 @@ QUIET_MODES = ["write", "read", "random", "comprehensive", "index", "meta_create
 @pytest.mark.parametrize("mode", QUIET_MODES)
 def test_quiet_workers_build_no_per_op_log_line(iotest_mod, work_dir, monkeypatch, mode):
     # with -q (the default) a log line per op costs about as much as a fast metadata op, inside the timed pass
-    if mode == "read":
+    if mode in ("read", "random"):
         iotest_mod.worker(3, 1024, str(work_dir), [], "write", "0000", True, True, 0)
     monkeypatch.setattr(iotest_mod, "format_op", lambda *a: pytest.fail("a log line was built"))
     results = []
@@ -329,7 +380,7 @@ def test_quiet_workers_build_no_per_op_log_line(iotest_mod, work_dir, monkeypatc
 
 @pytest.mark.parametrize("role", ["write", "read"])
 def test_quiet_simultaneous_workers_build_no_per_op_log_line(iotest_mod, work_dir, monkeypatch, role):
-    iotest_mod.layout_read_worker(3, 1024, str(work_dir), "t", "0000", True, True)
+    iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
     monkeypatch.setattr(iotest_mod, "format_op", lambda *a: pytest.fail("a log line was built"))
     results = []
     iotest_mod.worker(3, 1024, str(work_dir), results, role, "0000", True, True, 0, simultaneous_run_id="t")
@@ -344,7 +395,7 @@ def test_quiet_workers_print_a_progress_digit_every_tenth_of_their_files(iotest_
 
 @pytest.mark.parametrize("role", ["write", "read"])
 def test_quiet_simultaneous_workers_print_no_progress_digits(iotest_mod, work_dir, capsys, role):
-    iotest_mod.layout_read_worker(3, 1024, str(work_dir), "t", "0000", True, True)
+    iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
     capsys.readouterr()
     iotest_mod.worker(3, 1024, str(work_dir), [], role, "0000", True, True, 0, simultaneous_run_id="t")
     captured = capsys.readouterr()
@@ -355,14 +406,14 @@ def test_quiet_simultaneous_workers_print_no_progress_digits(iotest_mod, work_di
 def test_simultaneous_workers_use_their_runs_tree_and_the_role_names(iotest_mod, work_dir, role):
     # the layout leaves read_<i>.bin; a writer adds write_<i>.bin beside them, a reader adds nothing, and
     # neither touches the plain worker directory
-    iotest_mod.layout_read_worker(3, 1024, str(work_dir), "t", "0000", True, True)
+    iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
     iotest_mod.worker(3, 1024, str(work_dir), [], role, "0000", True, True, 0, simultaneous_run_id="t")
     names = {f"read_{i}.bin" for i in (1, 2, 3)} | ({f"write_{i}.bin" for i in (1, 2, 3)} if role == "write" else set())
     assert {p.name for p in (work_dir / ".iotest_simul_t" / "worker_0000").iterdir()} == names
     assert [p.name for p in work_dir.iterdir()] == [".iotest_simul_t"]
 
 
-@pytest.mark.parametrize("mode,writes", [("meta_create", False), ("index", False), ("write", True), ("read", True)])
+@pytest.mark.parametrize("mode,writes", [("meta_create", False), ("index", False), ("write", True), ("read", False)])
 def test_only_passes_that_may_write_make_a_write_call_per_file(iotest_mod, work_dir, monkeypatch, mode, writes):
     made = []
     real_partial = iotest_mod.functools.partial
@@ -396,7 +447,7 @@ def test_verbose_workers_name_each_op(iotest_mod, work_dir, capsys, mode, verb):
 
 @pytest.mark.parametrize("role,verb", [("write", "Wrote"), ("read", "Read")])
 def test_verbose_simultaneous_workers_log_their_mode_ops_lateness_and_end(iotest_mod, work_dir, capsys, role, verb):
-    iotest_mod.layout_read_worker(3, 1024, str(work_dir), "t", "0000", True, True)
+    iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
     capsys.readouterr()
     late = []
     iotest_mod.worker(3, 1024, str(work_dir), [], role, "0000", False, True, iotest_mod.shared_clock() - 5,

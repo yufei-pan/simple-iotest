@@ -68,14 +68,17 @@ def test_simultaneous_requires_pc_ge_2(run_main, work_dir):
 
 def test_tuning_attempt_readers_find_the_layout_of_a_larger_count(iotest_mod, work_dir, rec_tl):
     # the tuner lays out read files for its largest process count (12 -> 11 layout workers) and then
-    # runs attempts at smaller counts; readers at pc=9 must find those files, or they recreate every
-    # read file inside the timed read pass
-    iotest_mod.run_simultaneous_layout(1, 1024, [str(work_dir)], "r", 11, True, True, rec_tl)
+    # runs attempts at smaller counts; readers at pc=9 must find those files
+    iotest_mod.run_layout(1, 1024, [str(work_dir)], "r", range(11), True, True, rec_tl)
     simul = Path(work_dir) / ".iotest_simul_r"
     laid_out = {p: p.stat().st_mtime_ns for p in simul.rglob("read_*.bin")}
-    iotest_mod.main(1024, 1, 9, str(work_dir), ["simultaneous"], True, True, tl=rec_tl, no_report=True,
+    assert len(laid_out) == 11
+    result = iotest_mod.main(1024, 1, 9, str(work_dir), ["simultaneous"], True, True, tl=rec_tl, no_report=True,
         benchmarkTime=1, simultaneous_run_id="r", simultaneous_skip_layout=True,
         simultaneous_skip_cleanup=True, simultaneous_write_count=4)
+    # a reader that finds no file fails its read
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert len(result["outResults"]["read"]) == 5
     assert {p: p.stat().st_mtime_ns for p in simul.rglob("read_*.bin")} == laid_out
     # writers are the first workers too, so every attempt overwrites the same files
     assert sorted(p.name for p in simul.iterdir()) == [f"worker_{c:04d}" for c in range(11)]
@@ -148,7 +151,7 @@ def test_a_partly_failed_layout_reports_its_failures_everywhere(iotest_mod, run_
     report = "\n".join(rec_tl.printed)
     assert "Report for layout mode:" in report
     assert "Failed layout ops:      \t1 of 4, first error: " + BLOCKED_ERROR in report
-    assert "Layout writes are not timed, and the timed simultaneous pass did not run." in report
+    assert "Layout writes are not timed, and the timed pass that reads these files did not run." in report
     data = json.loads(json_path.read_text())
     assert data["failed_ops"] == 1
     entry = data["results"]["layout"]
@@ -169,12 +172,12 @@ def test_a_layout_worker_that_dies_fails_all_its_files_once(iotest_mod, run_main
     # content, say): all 3 of its files count as failed, the first not twice
     real_write = iotest_mod.FileContent.write
 
-    def write(self, file_name, index, quiet=False):
+    def write(self, file_name, index, quiet=False, folder=None):
         if "worker_0001" in file_name:
             if index == 0:
                 return None, "OSError: first file"
             raise MemoryError
-        return real_write(self, file_name, index, quiet)
+        return real_write(self, file_name, index, quiet, folder)
 
     monkeypatch.setattr(iotest_mod.FileContent, "write", write)
     result = run_main(["simultaneous"], process_count=2, file_count=3, tl=rec_tl)

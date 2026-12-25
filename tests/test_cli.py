@@ -114,6 +114,29 @@ def test_cli_total_size_fills_file_count(tmp_path):
     assert proc.returncode == 0
 
 
+@pytest.mark.parametrize("args,files,size,says", [
+    # nothing else given: a file of what is left for each of the default 36 processes
+    (["-ts", "100k"], 36, 2844, "Adjusted -fs to 2.78 KiB to fit total_size 100.00 KiB"),
+    # one file of the default 30 MiB per process would be 120 MiB: the file size was not given either
+    (["-pc", "4", "-ts", "100k"], 4, 25600, "Adjusted -fs to 25.00 KiB to fit total_size 100.00 KiB"),
+    # two files of 40 KiB fit, so two processes
+    (["-fs", "40k", "-ts", "100k"], 2, 40960, "Adjusted -t/-pc to 2 to fit total_size 100.00 KiB"),
+    # only the file count is left to choose, and one per process is too much already
+    (["-fs", "40k", "-pc", "4", "-ts", "100k"], 4, 40960,
+     "with the settings given this run takes at least 160.00 KiB, more than total_size 100.00 KiB"),
+    # as before when it fits
+    (["-fs", "10k", "-pc", "2", "-ts", "100k"], 10, 10240, "Adjusted -fc to 5 to fit total_size 100.00 KiB"),
+    (["-fc", "2", "-pc", "2", "-ts", "100k"], 4, 25600, "Adjusted -fs to 25.00 KiB to fit total_size 100.00 KiB"),
+    (["-fc", "2", "-fs", "10k", "-ts", "100k"], 10, 10240, "Adjusted -t/-pc to 5 to fit total_size 100.00 KiB"),
+])
+def test_cli_total_size_is_what_the_run_writes(tmp_path, args, files, size, says):
+    work = tmp_path / "w"
+    proc = run_iotest([*args, "-d", str(work), "-nl", "-nr", "-z", "-bt", "1", "write"])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert [p.stat().st_size for p in work.rglob("temp_*.bin")] == [size] * files
+    assert says in proc.stdout
+
+
 def test_cli_wtpt_rejects_index_only(tmp_path):
     work = tmp_path / "w"
     work.mkdir()

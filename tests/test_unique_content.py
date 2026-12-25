@@ -115,8 +115,8 @@ def test_stamps_do_not_repeat_when_a_pid_is_reused(iotest_mod, tmp_path):
     assert blocks(dirs[0]).isdisjoint(blocks(dirs[1]))
 
 
-def test_unique_stamps_files_that_read_mode_recreates(run_main, work_dir):
-    # read on a fresh directory recreates every file before reading it
+def test_unique_stamps_the_files_laid_out_for_a_read(run_main, work_dir):
+    # a read in a fresh directory lays every file out first
     run_main(["read"], file_count=2, file_size=8192, zeros=True, unique=True)
     first, second = worker_files(work_dir)
     assert len(blocks(first)) == len(blocks(second)) == 16

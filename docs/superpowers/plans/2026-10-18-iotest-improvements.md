@@ -345,7 +345,7 @@ Done when: the full suite passes, vermin reports 3.6, and no user-visible string
 ## Task 10: Packaging, docs and CI
 
 1. `pyproject.toml`, following `../tee-logger/pyproject.toml` (absolute:
-   `/mnt/optane/work/cas/tee-logger/pyproject.toml`):
+   `<cas>/tee-logger/pyproject.toml`):
    - `[build-system]` `requires = ["setuptools>=61"]`, `build-backend = "setuptools.build_meta"`;
    - `dynamic = ["version"]` with `[tool.setuptools.dynamic] version = {attr = "iotest.version"}`
      (remove the static version), `[tool.setuptools] py-modules = ["iotest"]`;
@@ -355,7 +355,7 @@ Done when: the full suite passes, vermin reports 3.6, and no user-visible string
    - refresh `uv.lock` (`uv lock`).
    `uv build` must produce a wheel with only `iotest.py` and dist-info at version 3.69.1, and an
    sdist that includes `tests/conftest.py` (add a MANIFEST.in if needed).
-2. Add `LICENSE` with the GPL-3.0 text copied from `/mnt/optane/work/cas/multiCMD/LICENSE`.
+2. Add `LICENSE` with the GPL-3.0 text copied from `<cas>/multiCMD/LICENSE`.
 3. README refresh: remove the stray "Generated:" line, fix typos ("Recommand", "seperate");
    `-q` is the default and `-v` gives per-file output; Tee_Logger is a required dependency,
    installed automatically, logging to /var/log by default; document every option (including

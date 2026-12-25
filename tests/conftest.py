@@ -61,6 +61,33 @@ def work_dir(tmp_path):
 
 
 @pytest.fixture
+def run_files(iotest_mod):
+    # the paths of the temp files a run's plain workers use
+    def _paths(directories, process_count, file_count):
+        return [Path(iotest_mod.worker_file_path(directory, counter_name, index, file_count))
+                for directory, counter_name in iotest_mod.worker_dirs(directories, process_count)
+                for index in range(file_count)]
+
+    return _paths
+
+
+@pytest.fixture
+def spy_processes(iotest_mod, monkeypatch):
+    # calls spy(target, args) for every process a run makes. The class itself stays in place: workers that are not
+    # forked are handed over by its name
+    def _spy(spy):
+        real = iotest_mod.Process.__init__
+
+        def init(self, target, args):
+            spy(target, args)
+            real(self, target=target, args=args)
+
+        monkeypatch.setattr(iotest_mod.Process, "__init__", init)
+
+    return _spy
+
+
+@pytest.fixture
 def make_tl(tmp_path):
     def _make(**kwargs):
         kwargs.setdefault("systemLogFileDir", str(tmp_path / "logs"))

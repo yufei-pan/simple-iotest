@@ -119,14 +119,6 @@ def test_addToDicWithoutOverwrite(iotest_mod):
     assert d["write_2"] == [2.0]
 
 
-def test_throughput_status(iotest_mod):
-    assert iotest_mod.throughput_status(None, 100) == "missing"
-    assert iotest_mod.throughput_status(50, 100) == "below"
-    assert iotest_mod.throughput_status(100, 100) == "ok"
-    assert iotest_mod.throughput_status(100 * iotest_mod.TUNING_TOLERANCE, 100) == "ok"
-    assert iotest_mod.throughput_status(100 * iotest_mod.TUNING_TOLERANCE + 1, 100) == "above"
-
-
 def test_sync_and_measure_bandwidth(iotest_mod):
     out = {"write": [0.1, 0.1]}
     total = {"write": 0.5}
@@ -142,6 +134,10 @@ def test_sync_and_measure_bandwidth(iotest_mod):
     }
     assert iotest_mod.measure_role_bandwidth(result, "write") == pytest.approx(bps)
     assert iotest_mod.sync_bandwidth_bps(out, total, 1024, 2, 2, "read") is None
+    # of two write passes, the first; the second took longer
+    twice = {name: {"write_1": value["write"], "write_2": value["write"]} for name, value in result.items() if isinstance(value, dict)}
+    twice["totalTime"]["write_2"] = 2.0
+    assert iotest_mod.measure_role_bandwidth(dict(result, **twice), "write") == pytest.approx(bps)
 
 
 def test_calc_iops(iotest_mod):

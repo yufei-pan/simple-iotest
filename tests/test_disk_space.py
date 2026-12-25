@@ -94,19 +94,19 @@ def test_tuning_with_cleanup_prints_no_cleanup_hint(tmp_path):
     assert "--cleanup" not in proc.stdout
 
 
-def test_leftover_hint_counts_only_the_runs_workers(iotest_mod, work_dir):
-    for _, _, path in iotest_mod.worker_files([str(work_dir)], 14, 1):
-        Path(path).parent.mkdir(exist_ok=True)
-        Path(path).write_bytes(b"x")
+def test_leftover_hint_counts_only_the_runs_workers(iotest_mod, work_dir, run_files):
+    for path in run_files([str(work_dir)], 14, 1):
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"x")
     # a run at 12 used workers 0000..0011; 0012 and 0013 belong to another run
     assert "Left 12 test files" in iotest_mod.leftover_hint([str(work_dir)], 12, 1)
 
 
-def test_leftover_hint_covers_every_directory(iotest_mod, tmp_path):
+def test_leftover_hint_covers_every_directory(iotest_mod, tmp_path, run_files):
     dirs = [str(tmp_path / "a"), str(tmp_path / "b")]
-    for _, _, path in iotest_mod.worker_files(dirs, 4, 2):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_bytes(b"x" * 100)
+    for path in run_files(dirs, 4, 2):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 100)
     hint = iotest_mod.leftover_hint(dirs, 4, 2)
     assert hint == "Left 8 test files (%sB) in %s; use -cl/--cleanup to remove them." % (
         iotest_mod.format_bytes(800), ", ".join(dirs))
@@ -114,10 +114,10 @@ def test_leftover_hint_covers_every_directory(iotest_mod, tmp_path):
     assert iotest_mod.leftover_hint(dirs, 4, 10) is None
 
 
-def test_leftover_hint_does_not_hold_every_path(iotest_mod, work_dir):
-    for _, _, path in iotest_mod.worker_files([str(work_dir)], 4, 500):
-        Path(path).parent.mkdir(exist_ok=True)
-        Path(path).write_bytes(b"x")
+def test_leftover_hint_does_not_hold_every_path(iotest_mod, work_dir, run_files):
+    for path in run_files([str(work_dir)], 4, 500):
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"x")
     tracemalloc.start()
     try:
         hint = iotest_mod.leftover_hint([str(work_dir)], 4, 500)
@@ -147,7 +147,7 @@ def test_cli_cleanup_flag(tmp_path):
 
 
 def test_read_counts_the_files_it_must_create(run_main, work_dir, iotest_mod, monkeypatch):
-    # read_file recreates a missing file at full size before reading it
+    # the layout pass before a read writes each missing file at full size
     fake_free(iotest_mod, monkeypatch, 1000)
     with pytest.raises(SystemExit):
         run_main(["read"])
@@ -163,7 +163,7 @@ def test_read_of_existing_files_needs_no_space(run_main, work_dir, iotest_mod, m
 
 def test_simultaneous_tuning_checks_space_before_its_layout(iotest_mod, work_dir, rec_tl, monkeypatch, tiny):
     layouts = []
-    monkeypatch.setattr(iotest_mod, "run_simultaneous_layout", lambda *a, **k: layouts.append(a))
+    monkeypatch.setattr(iotest_mod, "run_layout", lambda *a, **k: layouts.append(a))
     fake_free(iotest_mod, monkeypatch, 1000)
     options = iotest_mod.RunOptions(file_size=1024, file_count=2, process_count=2, directories=str(work_dir),
         modes=["simultaneous"], quiet=True, zeros=True, no_report=True, benchmark_time=tiny["benchmarkTime"])
@@ -174,7 +174,7 @@ def test_simultaneous_tuning_checks_space_before_its_layout(iotest_mod, work_dir
 
 
 def test_tuning_cleans_up_only_after_the_last_attempt(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, tiny):
-    # deleting files between attempts would make the next read attempt recreate them inside its timing
+    # deleting files between attempts would make every read attempt lay them out again
     run_main(["write"], process_count=2, file_count=2)
     events = []
     real_attempt, real_cleanup = iotest_mod._run_tuning_main, iotest_mod.cleanup_worker_files
@@ -192,12 +192,12 @@ def test_tuning_cleans_up_only_after_the_last_attempt(run_main, iotest_mod, work
     assert temp_files(work_dir) == []
 
 
-def test_tuning_cleanup_keeps_files_of_other_runs(iotest_mod, work_dir, rec_tl, tiny):
+def test_tuning_cleanup_keeps_files_of_other_runs(iotest_mod, work_dir, rec_tl, tiny, run_files):
     # an earlier -pc 14 run left 0000..0013/temp_*.bin; tuning from -pc 12 runs attempts at 12 and 1,
     # so -cl removes the files of workers 0000..0011 but not those of 0012 and 0013
-    for _, _, path in iotest_mod.worker_files([str(work_dir)], 14, 2):
-        Path(path).parent.mkdir(exist_ok=True)
-        Path(path).write_bytes(b"x" * 1024)
+    for path in run_files([str(work_dir)], 14, 2):
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"x" * 1024)
     options = iotest_mod.RunOptions(file_size=1024, file_count=2, process_count=12, directories=str(work_dir),
         modes=["write"], quiet=True, zeros=True, no_report=True, benchmark_time=tiny["benchmarkTime"], cleanup=True)
     iotest_mod.tune_for_targets(options, rec_tl, 1, None)
@@ -256,7 +256,7 @@ def test_disk_check_comes_before_the_memory_pause(run_main, iotest_mod, monkeypa
 def test_simultaneous_attempts_rely_on_the_tuners_upfront_check(iotest_mod, work_dir, rec_tl, monkeypatch):
     # attempts overwrite the writer files of earlier attempts, which still hold their space;
     # counting them again as new could stop tuning half way with a false "not enough space"
-    iotest_mod.run_simultaneous_layout(1, 1024, [str(work_dir)], "r", 1, True, True, rec_tl)
+    iotest_mod.run_layout(1, 1024, [str(work_dir)], "r", [0], True, True, rec_tl)
     fake_free(iotest_mod, monkeypatch, 0)
     result = iotest_mod.main(1024, 1, 2, str(work_dir), ["simultaneous"], True, True, tl=rec_tl,
         no_report=True, benchmarkTime=1, simultaneous_run_id="r", simultaneous_skip_layout=True)
