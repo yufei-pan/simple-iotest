@@ -72,9 +72,13 @@ def test_tuning_attempt_readers_find_the_layout_of_a_larger_count(iotest_mod, wo
     iotest_mod.run_layout(1, 1024, [str(work_dir)], "r", range(11), True, True, rec_tl)
     simul = Path(work_dir) / ".iotest_simul_r"
     laid_out = {p: p.stat().st_mtime_ns for p in simul.rglob("read_*.bin")}
-    iotest_mod.main(1024, 1, 9, str(work_dir), ["simultaneous"], True, True, tl=rec_tl, no_report=True,
+    assert len(laid_out) == 11
+    result = iotest_mod.main(1024, 1, 9, str(work_dir), ["simultaneous"], True, True, tl=rec_tl, no_report=True,
         benchmarkTime=1, simultaneous_run_id="r", simultaneous_skip_layout=True,
         simultaneous_skip_cleanup=True, simultaneous_write_count=4)
+    # a reader that finds no file fails its read
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert len(result["outResults"]["read"]) == 5
     assert {p: p.stat().st_mtime_ns for p in simul.rglob("read_*.bin")} == laid_out
     # writers are the first workers too, so every attempt overwrites the same files
     assert sorted(p.name for p in simul.iterdir()) == [f"worker_{c:04d}" for c in range(11)]

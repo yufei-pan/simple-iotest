@@ -114,6 +114,16 @@ def test_reads_on_zfs_say_that_they_can_come_from_memory(run_main, iotest_mod, w
     assert FROM_MEMORY not in report_section(rec_tl, other_key)
 
 
+@pytest.mark.patches_workers
+def test_random_reads_on_zfs_say_it_too(run_main, iotest_mod, work_dir, rec_tl, monkeypatch):
+    on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache=False)
+    flips = iter([1, 0])
+    monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: next(flips))
+    run_main(["random"], file_count=2, tl=rec_tl)
+    assert FROM_MEMORY in report_section(rec_tl, "random_read")
+    assert FROM_MEMORY not in report_section(rec_tl, "random_write")
+
+
 @pytest.mark.parametrize("modes,drops_cache", [(["write", "read"], True), (["write"], False), (["index", "meta"], False)])
 def test_no_such_note_where_the_cache_is_dropped_or_nothing_is_read(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, modes, drops_cache):
     on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache)

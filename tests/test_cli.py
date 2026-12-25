@@ -115,6 +115,8 @@ def test_cli_total_size_fills_file_count(tmp_path):
 
 
 @pytest.mark.parametrize("args,files,size,says", [
+    # nothing else given: a file of what is left for each of the default 36 processes
+    (["-ts", "100k"], 36, 2844, "Adjusted -fs to 2.78 KiB to fit total_size 100.00 KiB"),
     # one file of the default 30 MiB per process would be 120 MiB: the file size was not given either
     (["-pc", "4", "-ts", "100k"], 4, 25600, "Adjusted -fs to 25.00 KiB to fit total_size 100.00 KiB"),
     # two files of 40 KiB fit, so two processes

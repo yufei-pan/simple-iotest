@@ -134,8 +134,9 @@ def test_sync_and_measure_bandwidth(iotest_mod):
     }
     assert iotest_mod.measure_role_bandwidth(result, "write") == pytest.approx(bps)
     assert iotest_mod.sync_bandwidth_bps(out, total, 1024, 2, 2, "read") is None
-    # of two write passes, the first
-    twice = {name: {"write_1": value["write"]} for name, value in result.items() if isinstance(value, dict)}
+    # of two write passes, the first; the second took longer
+    twice = {name: {"write_1": value["write"], "write_2": value["write"]} for name, value in result.items() if isinstance(value, dict)}
+    twice["totalTime"]["write_2"] = 2.0
     assert iotest_mod.measure_role_bandwidth(dict(result, **twice), "write") == pytest.approx(bps)
 
 

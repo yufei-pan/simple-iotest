@@ -174,12 +174,13 @@ def test_a_pass_is_timed_on_perf_counter_whatever_the_shared_clock_counts(iotest
         reads.append(1)
         return real_clock() + (3600 if len(reads) > 1 else 0)
 
-    start = real_clock()
+    # the worker comes 5 s late, and its time is from the pass's start, not from its own
+    start = real_clock() - 5
     monkeypatch.setattr(iotest_mod, "shared_clock", clock)
     results = []
     iotest_mod.worker(2, 1024, str(work_dir), results, mode, "0000", True, True, start, simultaneous_run_id=run_id)
     assert reads
-    assert 0 < iotest_mod.pass_time(results) < 60
+    assert 5 <= iotest_mod.pass_time(results) < 65
 
 
 def test_shared_clock_is_perf_counter_from_python_3_10(iotest_mod):

@@ -193,8 +193,9 @@ def test_a_layout_worker_writes_only_what_a_read_would_not_find(iotest_mod, work
     assert [p.stat().st_size for p in files] == [4096] * 3
     assert (files[0].read_bytes(), files[0].stat().st_mtime_ns) == before
     results = []
-    iotest_mod.worker(2, 4096, str(work_dir), results, "read", "0", True, False, 0)
-    assert not [s for s in iotest_mod.result_samples(results) if isinstance(s, str)]
+    iotest_mod.worker(3, 4096, str(work_dir), results, "read", "0", True, False, 0)
+    samples = list(iotest_mod.result_samples(results))
+    assert len(samples) == 3 and not [s for s in samples if isinstance(s, str)]
 
 
 def test_index_worker_holds_no_file_data(iotest_mod, work_dir):

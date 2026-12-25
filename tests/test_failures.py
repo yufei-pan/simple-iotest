@@ -161,6 +161,7 @@ def test_worker_that_dies_counts_its_ops_as_failed(run_main, work_dir, webhook):
     result = run_main(["write"], file_count=3, message_end_point_address=url)
     assert result["outResults"]["write"] == []
     assert len(result["failedOps"]["write"]) == 3
+    assert result["totalTime"] == {}
     (request,) = received()
     assert "all 3 ops failed" in request["json"]["content"]
 

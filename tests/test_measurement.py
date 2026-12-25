@@ -105,6 +105,8 @@ def test_late_start_is_reported_and_warned(run_main, rec_tl, iotest_mod, monkeyp
     assert len(line) == 1
     assert "Late starts:           \t2 of 2 workers, up to " in line[0]
     assert " s late (sync figures include the delay)" in line[0]
+    # and they do
+    assert result["totalTime"]["write"] > longest
     assert len([m for m in rec_tl.logged if "started late" in m]) == 1
 
 
@@ -174,6 +176,8 @@ def test_random_mode_dead_worker_failures_go_under_random(run_main, iotest_mod, 
     assert list(result["outResults"]) == ["random"]
     assert len(result["failedOps"]["random"]) == 2
     assert result["late_starts"] == {"random": (0, 0.0)}
+    # nobody was left to say when the pass was over
+    assert result["totalTime"] == {}
 
 
 def test_comprehensive_sections_carry_the_estimate_note(run_main, rec_tl):

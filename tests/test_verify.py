@@ -114,15 +114,23 @@ def test_a_read_without_verify_still_writes_what_is_missing(run_main, iotest_mod
 
 
 @pytest.mark.patches_workers
-def test_a_verified_random_pass_reports_a_file_cut_short_and_writes_the_missing_ones(run_main, iotest_mod, work_dir, monkeypatch):
-    # files that are not there are normal for it; one that is there and shorter has lost something. It only reads here
+@pytest.mark.parametrize("size_before", [None, 512, 2048])
+def test_a_verified_random_pass_has_its_files_whatever_was_there(run_main, iotest_mod, work_dir, monkeypatch, size_before):
+    # it writes as well as reads, so it checks its own files, not an earlier run's: one of another size (a run at another
+    # -fs left it) is written anew before the pass, like a missing one. It only reads here
     monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: 0)
-    run_main(["write"], process_count=2, file_count=3, verify=True)
-    damage(work_dir)
+    if size_before:
+        run_main(["write"], process_count=2, file_count=3, file_size=size_before, verify=True)
     result = run_main(["random"], process_count=2, file_count=3, verify=True)
-    assert sorted(result["failedOps"]["random_read"]) == [
-        f"{work_dir / '0000' / name} is missing or not 1024 bytes" for name in ("temp_1.bin", "temp_2.bin")]
-    assert len(result["outResults"]["random_read"]) == 4
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert len(result["outResults"]["random_read"]) == 6
+
+
+def test_a_random_pass_after_a_verified_read_has_its_files(run_main, work_dir):
+    # the read reports what is not there and writes nothing; the pass after it needs the files all the same
+    result = run_main(["read", "random"], process_count=2, file_count=4, verify=True)
+    assert {key: len(errors) for key, errors in result["failedOps"].items() if errors} == {"read": 8}
+    assert sum(len(times) for key, times in result["outResults"].items() if key.startswith("random_")) == 8
 
 
 @pytest.mark.patches_workers

@@ -1,4 +1,5 @@
 import math
+import random
 
 import pytest
 
@@ -194,7 +195,7 @@ def test_dual_role_shared_pc_targets_met_finalizes(iotest_mod, work_dir, rec_tl,
     finalized = []
     monkeypatch.setattr(iotest_mod, "_finalize_tuning_run", lambda *a, **k: finalized.append(a))
     _call_dual(iotest_mod, work_dir, rec_tl, 1000, 2000)
-    assert finalized, "expected tuning run to be finalized"
+    assert [a[2] for a in finalized] == [4]
 
 
 def test_dual_role_shared_pc_best_effort_at_pc1(iotest_mod, work_dir, rec_tl, monkeypatch):
@@ -203,7 +204,7 @@ def test_dual_role_shared_pc_best_effort_at_pc1(iotest_mod, work_dir, rec_tl, mo
     finalized = []
     monkeypatch.setattr(iotest_mod, "_finalize_tuning_run", lambda *a, **k: finalized.append(a))
     _call_dual(iotest_mod, work_dir, rec_tl, 100, 100)
-    assert finalized
+    assert [a[2] for a in finalized] == [1]
     assert any("best effort" in m for m in rec_tl.printed)
 
 
@@ -273,18 +274,24 @@ def _stub_simul(iotest_mod, monkeypatch, measure, process_count=None):
     return finalized
 
 
+def final_setting(finalized):
+    """(processes, writers) of the one final run."""
+    ((options, tl, process_count, writers),) = finalized
+    return process_count, writers
+
+
 def test_simul_tuning_both_targets_met_finalizes(iotest_mod, work_dir, rec_tl, monkeypatch):
-    # measured == target -> status 'ok' for both -> finalize and return 0
+    # measured == target for both: the first setting is the one
     finalized = _stub_simul(iotest_mod, monkeypatch, {"write": 1000, "read": 2000})
     _call_simul(iotest_mod, work_dir, rec_tl, 1000, 2000)
-    assert finalized, "expected simultaneous tuning to finalize"
+    assert final_setting(finalized) == (2, 1)
 
 
 def test_simul_tuning_both_ok_above_pc2_finalizes(iotest_mod, work_dir, rec_tl, monkeypatch):
-    # both within the tolerance at pc=4: that setting is the one
+    # both within the tolerance at pc=4, split as the targets are: that setting is the one
     finalized = _stub_simul(iotest_mod, monkeypatch, {"write": 1000, "read": 2000})
     _call_simul(iotest_mod, work_dir, rec_tl, 1000, 2000, process_count=4)
-    assert finalized
+    assert final_setting(finalized) == (4, 1)
 
 
 def test_simul_tuning_cannot_meet_both_exits(iotest_mod, work_dir, rec_tl, monkeypatch):
@@ -295,17 +302,15 @@ def test_simul_tuning_cannot_meet_both_exits(iotest_mod, work_dir, rec_tl, monke
 
 
 def test_simul_tuning_write_only_target_reached(iotest_mod, work_dir, rec_tl, monkeypatch):
-    # write-only target met -> finalize and return 0
     finalized = _stub_simul(iotest_mod, monkeypatch, {"write": 1000, "read": 2000})
     _call_simul(iotest_mod, work_dir, rec_tl, 1000, None)
-    assert finalized
+    assert final_setting(finalized) == (2, 1)
 
 
 def test_simul_tuning_read_only_target_reached(iotest_mod, work_dir, rec_tl, monkeypatch):
-    # read-only target met -> finalize and return 0 (mirrors write-only branch)
     finalized = _stub_simul(iotest_mod, monkeypatch, {"write": 1000, "read": 2000})
     _call_simul(iotest_mod, work_dir, rec_tl, None, 2000)
-    assert finalized
+    assert final_setting(finalized) == (2, 1)
 
 
 def test_simul_tuning_write_only_below_accepts_last_valid(iotest_mod, work_dir, rec_tl, monkeypatch, tiny):
@@ -321,7 +326,7 @@ def test_simul_tuning_write_only_below_accepts_last_valid(iotest_mod, work_dir, 
 
     finalized = _stub_simul(iotest_mod, monkeypatch, stateful, process_count=4)
     _call_simul(iotest_mod, work_dir, rec_tl, 1000, None, process_count=4)
-    assert finalized
+    assert final_setting(finalized) == (4, 2)
 
 
 @pytest.mark.parametrize("role,expected_writers", [("write", 3), ("read", 1)])
@@ -340,7 +345,7 @@ def test_simul_tuning_below_target_first_moves_a_worker_to_the_target_role(iotes
     _call_simul(iotest_mod, work_dir, rec_tl, 1000 if role == "write" else None, 1000 if role == "read" else None,
         process_count=4)
     assert attempts == [(4, 2), (4, expected_writers)]
-    assert finalized
+    assert final_setting(finalized) == (4, expected_writers)
 
 
 def test_simul_tuning_write_only_above_walks_to_minimum(iotest_mod, work_dir, rec_tl, monkeypatch):
@@ -348,14 +353,14 @@ def test_simul_tuning_write_only_above_walks_to_minimum(iotest_mod, work_dir, re
     # which is accepted as best effort
     finalized = _stub_simul(iotest_mod, monkeypatch, {"write": 10**9, "read": 2000}, process_count=4)
     _call_simul(iotest_mod, work_dir, rec_tl, 1000, None, process_count=4)
-    assert finalized
+    assert final_setting(finalized) == (4, 1)
 
 
 def test_simul_tuning_read_only_above_walks_to_minimum(iotest_mod, work_dir, rec_tl, monkeypatch):
     # read-only, read above target -> fewer readers until one is left
     finalized = _stub_simul(iotest_mod, monkeypatch, {"write": 1000, "read": 10**9}, process_count=4)
     _call_simul(iotest_mod, work_dir, rec_tl, None, 1000, process_count=4)
-    assert finalized
+    assert final_setting(finalized) == (4, 3)
 
 
 def test_simul_tuning_one_below_rebalances_ratio_then_exits(iotest_mod, work_dir, rec_tl, monkeypatch):
@@ -370,16 +375,15 @@ def test_simul_tuning_one_below_rebalances_ratio_then_exits(iotest_mod, work_dir
 def test_simul_tuning_both_above_rebalances_and_accepts(iotest_mod, work_dir, rec_tl, monkeypatch):
     # Both roles well above target -> down to one worker each
     finalized = _stub_simul(iotest_mod, monkeypatch, {"write": 10**9, "read": 10**9}, process_count=4)
-    # very low targets -> both measured above; search should still terminate
     _call_simul(iotest_mod, work_dir, rec_tl, 1, 1, process_count=4)
-    assert finalized
+    assert final_setting(finalized) == (2, 1)
 
 
 def test_simul_tuning_asymmetric_above_ok_finalizes(iotest_mod, work_dir, rec_tl, monkeypatch):
-    # write above / read ok asymmetric case -> ratio bump then finalize
+    # write far above, read within the tolerance, and no split has fewer workers
     finalized = _stub_simul(iotest_mod, monkeypatch, {"write": 10**9, "read": 2000}, process_count=2)
     _call_simul(iotest_mod, work_dir, rec_tl, 1000, 2000)
-    assert finalized
+    assert final_setting(finalized) == (2, 1)
 
 
 def test_simul_tuning_goes_on_from_the_split_the_run_used(iotest_mod, work_dir, rec_tl, monkeypatch):
@@ -394,8 +398,16 @@ def test_simul_tuning_goes_on_from_the_split_the_run_used(iotest_mod, work_dir, 
     _call_simul(iotest_mod, work_dir, rec_tl, 1, None, process_count=4)
     (attempt,) = [m for m in rec_tl.printed if m.startswith("tpt attempt")]
     assert "pc=2 (1w+1r)" in attempt
-    ((options, tl, pc, writers),) = finalized
-    assert (pc, writers) == (2, 1)
+    assert final_setting(finalized) == (2, 1)
+
+
+@pytest.mark.parametrize("role,setting", [("write", (10, 4)), ("read", (10, 6))])
+def test_simul_tuning_shares_out_the_workers_that_a_memory_cut_left(iotest_mod, work_dir, rec_tl, monkeypatch, role, setting):
+    # -pc 36, memory for 10, and 4 workers of the role reach its target: the split moves within the 10 that run
+    finalized = _stub_simul(iotest_mod, monkeypatch, lambda result, r: 10 * result["mode_process_counts"][r], process_count=10)
+    targets = {"write": None, "read": None, role: 39}
+    _call_simul(iotest_mod, work_dir, rec_tl, targets["write"], targets["read"], process_count=36)
+    assert final_setting(finalized) == setting
 
 
 def test_simul_tuning_cannot_measure_exits(iotest_mod, work_dir, rec_tl, monkeypatch):
@@ -489,12 +501,57 @@ def test_simultaneous_tuning_moves_workers_to_the_role_that_misses(iotest_mod, m
     assert setting == (8, 6)
 
 
-@pytest.mark.parametrize("modes", [("write",), ("simultaneous",)])
-def test_tuning_at_its_attempt_limit_takes_the_fewest_that_reached_the_target(iotest_mod, monkeypatch, rec_tl, work_dir, modes):
-    # each attempt comes out 12 % above the target, whatever it runs with: no attempt is the last by itself
-    setting, ran = tune(iotest_mod, monkeypatch, rec_tl, work_dir, lambda w, r: (112, 112), 100, None, process_count=1000, modes=modes)
-    assert len(ran) == iotest_mod.MAX_TUNING_ATTEMPTS
-    assert setting == ran[-1]
+def test_simultaneous_tuning_shares_out_all_the_workers_there_are(iotest_mod, monkeypatch, rec_tl, work_dir):
+    # 2 writers + 3 readers ask for 4 + 3, more than the 5 there are: in that ratio it is 3 + 2, which reach both targets
+    moved = {(2, 3): (50, 160), (3, 2): (105, 155)}
+    setting, ran = tune(iotest_mod, monkeypatch, rec_tl, work_dir, lambda w, r: moved[w, r], 100, 150, process_count=5,
+        modes=("simultaneous",))
+    assert ran == [(5, 2), (5, 3)]
+    assert setting == (5, 3)
+
+
+@pytest.mark.parametrize("process_count", [8, 36, 128, 1000])
+@pytest.mark.parametrize("filled_by,above,fewest", [(1, 1.12, 1), (1, 3, 1), (10, 1.12, 9), (10, 1.7, 6)])
+def test_tuning_storage_that_a_few_workers_fill_ends_on_the_fewest(iotest_mod, monkeypatch, rec_tl, work_dir, process_count,
+                                                                   filled_by, above, fewest):
+    # more workers than `filled_by` move no more, and all of them together move `above` times the target
+    if process_count < filled_by:
+        pytest.skip("they do not fill it")
+    setting, ran = tune(iotest_mod, monkeypatch, rec_tl, work_dir, lambda w, r: (10 * min(w, filled_by), 0),
+        10 * filled_by / above, None, process_count=process_count)
+    assert setting == (fewest, None)
+    # halving gets from 1000 to 1 in 10 attempts
+    assert len(ran) <= 12
+
+
+def test_simultaneous_tuning_storage_that_two_workers_fill_ends_on_them(iotest_mod, monkeypatch, rec_tl, work_dir):
+    # both roles share what it moves, 100, and one worker each gets 50
+    setting, ran = tune(iotest_mod, monkeypatch, rec_tl, work_dir, lambda w, r: (100 * w / (w + r), 100 * r / (w + r)), 40, 40,
+        modes=("simultaneous",))
+    assert setting == (2, 1)
+    assert len(ran) <= 6
+
+
+def test_tuning_ends_on_a_setting_that_reached_the_target_whatever_the_noise(iotest_mod, monkeypatch, work_dir, make_tl):
+    # every attempt comes out up to 20 % off
+    for seed in range(100):
+        noise, moved = random.Random(seed), {}
+
+        def model(w, r):
+            moved[w] = 10 * min(w, 12) * noise.uniform(0.8, 1.2)
+            return moved[w], 0
+
+        setting, ran = tune(iotest_mod, monkeypatch, make_tl(), work_dir, model, 60, None)
+        assert moved[setting[0]] >= 60
+        assert len(ran) <= iotest_mod.MAX_TUNING_ATTEMPTS
+
+
+def test_tuning_at_its_attempt_limit_takes_the_fewest_that_reached_the_target(iotest_mod, monkeypatch, rec_tl, work_dir):
+    # 1000 processes reach it; from 500 up every attempt misses it by a hair and asks for one process more
+    setting, ran = tune(iotest_mod, monkeypatch, rec_tl, work_dir, lambda w, r: (150 if w == 1000 else 99.99, 0), 100, None,
+        process_count=1000)
+    assert [count for count, _ in ran] == [1000] + list(range(500, 500 + iotest_mod.MAX_TUNING_ATTEMPTS - 1))
+    assert setting == (1000, None)
 
 
 def test_tuning_gives_up_when_no_attempt_reached_the_target(iotest_mod, monkeypatch, rec_tl, work_dir):

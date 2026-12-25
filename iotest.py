@@ -119,6 +119,7 @@ class Process(multiprocessing.Process):
 	def run(self):
 		signal.signal(signal.SIGINT, signal.SIG_IGN)
 		end_with_parent()
+		check_stopped()
 		super().run()
 
 def Manager():
@@ -135,18 +136,38 @@ def end_processes(processes):
 
 STOP_SIGNALS = [getattr(signal, name) for name in ('SIGTERM', 'SIGHUP') if hasattr(signal, name)]
 
+# the signal that has stopped the run, once one has
+stopped_by = None
+
 def stop_run(signum, frame):
 	# SystemExit, as Ctrl+C is KeyboardInterrupt, so every clean-up on the way out runs. Once: timeout(1) signals the
 	# process and then its group, and the second signal would cut the clean-up short
+	global stopped_by
+	stopped_by = signum
 	for stop_signal in STOP_SIGNALS:
 		signal.signal(stop_signal, signal.SIG_IGN)
 	sys.exit(128 + signum)
+
+def check_stopped():
+	# once a pass's processes are started, and in each of them: Python drops what a signal raises while a process is
+	# forked (in the hooks of os.register_at_fork(), and logging has some), and the run would go on
+	if stopped_by is not None:
+		sys.exit(128 + stopped_by)
 
 def handle_stop_signals():
 	for stop_signal in STOP_SIGNALS:
 		# one that is ignored stays ignored (nohup)
 		if signal.getsignal(stop_signal) == signal.SIG_DFL:
 			signal.signal(stop_signal, stop_run)
+
+def to_the_end(clean_up, *args):
+	# a stop (a signal, Ctrl+C) that comes while files are deleted: the rest is deleted all the same, and then the run
+	# ends. A second Ctrl+C does cut it short
+	try:
+		clean_up(*args)
+	except (KeyboardInterrupt, SystemExit):
+		clean_up(*args)
+		raise
 
 # ------------------------------
 def format_bytes(size, use_1024_bytes=True):
@@ -343,10 +364,14 @@ def make_file_content(file_size, zeros, unique):
 # name, in the worker's own folder, and puts a new file in the place of anything else. The same goes for the result
 # files in -d
 class WorkFolder:
-	# a worker's directory below one of the -d directories, held open: what is made or removed in it goes by plain names
-	# in the open folder. Each folder on the way is opened in the one above it, and one that is a link is an error. Windows
-	# has no such calls: there everything goes by path
+	# a worker's directory below one of the -d directories, held open: the test files are made in the open folder, and
+	# what a run left is removed from it, by plain names. Each folder on the way is opened in the one above it. One that is
+	# a link is followed when the user or root made the link (worker directories on several disks); anybody else's is an
+	# error. The operations that a pass times go by path, as a program's do, once its worker has opened the folder.
+	# Windows has no such calls: there everything goes by path
 	by_descriptor = os.open in os.supports_dir_fd
+	# O_PATH (Linux) needs no permission to list a folder, which a shared scratch directory may not give
+	flags = getattr(os, 'O_PATH', os.O_RDONLY) | getattr(os, 'O_DIRECTORY', 0)
 
 	def __init__(self, directory, work_dir, make=False):
 		self.path = work_dir
@@ -355,8 +380,7 @@ class WorkFolder:
 			if make:
 				os.makedirs(work_dir, exist_ok=True)
 			return
-		# O_PATH (Linux) needs no permission to list -d itself, which a shared scratch directory may not give
-		self.fd = os.open(directory, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY)
+		self.fd = os.open(directory, self.flags)
 		try:
 			for name in os.path.relpath(work_dir, directory).split(os.sep):
 				self.step_into(name, make)
@@ -366,10 +390,8 @@ class WorkFolder:
 			raise
 
 	def step_into(self, name, make):
-		def open_it():
-			return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
 		try:
-			inner = open_it()
+			inner = self.open_folder(name)
 		except FileNotFoundError:
 			if not make:
 				raise
@@ -378,9 +400,29 @@ class WorkFolder:
 			except FileExistsError:
 				# another worker made it meanwhile (the one tree of a simultaneous run)
 				pass
-			inner = open_it()
+			inner = self.open_folder(name)
 		self.close()
 		self.fd = inner
+
+	def open_folder(self, name):
+		try:
+			return os.open(name, self.flags | os.O_NOFOLLOW, dir_fd=self.fd)
+		except OSError as e:
+			# a link, or no folder at all. The link itself is held open, so the one that is followed is the one whose owner
+			# was looked at. Without O_PATH (macOS) that cannot be done, and every link is an error
+			if e.errno not in (errno.ENOTDIR, errno.ELOOP) or not hasattr(os, 'O_PATH'):
+				raise
+			link = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=self.fd)
+			try:
+				st = os.fstat(link)
+				if not stat.S_ISLNK(st.st_mode):
+					raise
+				# a second name could be anybody's, where hard links to others' files are allowed
+				if st.st_uid not in (0, os.geteuid()) or st.st_nlink > 1:
+					raise OSError(errno.ELOOP, 'a link that neither you nor root made is not followed') from None
+				return os.open(os.readlink('', dir_fd=link), self.flags, dir_fd=self.fd)
+			finally:
+				os.close(link)
 
 	def close(self):
 		if self.fd is not None:
@@ -394,7 +436,14 @@ class WorkFolder:
 		self.close()
 
 	def names(self):
-		return os.listdir(self.path if self.fd is None else self.fd)
+		if self.fd is None:
+			return os.listdir(self.path)
+		# a descriptor made with O_PATH cannot be listed itself
+		fd = os.open('.', os.O_RDONLY, dir_fd=self.fd)
+		try:
+			return os.listdir(fd)
+		finally:
+			os.close(fd)
 
 	def remove(self, name, remove=os.remove):
 		# what is not there, or cannot go, stays
@@ -795,11 +844,17 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 		file_path = functools.partial(meta_file_path, directory, counter)
 	else:
 		work_dir, file_path = data_paths(directory, counter, mode, simultaneous_run_id)
-	folder = None
-	if writes or mode in ('index', 'meta_create'):
-		folder = WorkFolder(directory, work_dir, make=True)
-		if is_meta:
-			remove_meta_leftovers(folder)
+	makes = writes or mode in ('index', 'meta_create')
+	try:
+		# a pass that only reads or removes opens it too: none works through a link that is refused
+		folder = WorkFolder(directory, work_dir, make=makes)
+	except FileNotFoundError:
+		if makes:
+			raise
+		# each operation says that nothing is there
+		folder = None
+	if mode == 'meta_create':
+		remove_meta_leftovers(folder)
 	if time.perf_counter() > thread_start_time:
 		worker_log(f'Worker {counter} started late, expected start time {thread_start_time}, actual start time {time.perf_counter()}', level='error', quiet=quiet)
 		if late_starts is not None:
@@ -1061,9 +1116,9 @@ def cleanup_meta_dirs(directories, process_count):
 		try:
 			with WorkFolder(directory, meta_dir) as folder:
 				remove_meta_leftovers(folder)
+			remove_meta_dir(meta_dir)
 		except OSError:
 			pass
-		remove_meta_dir(meta_dir)
 		try:
 			os.rmdir(os.path.join(directory, counter_name))
 		except OSError:
@@ -1100,15 +1155,17 @@ def simultaneous_worker_dir(base_directory, run_id, counter):
 	return os.path.join(simultaneous_tree(base_directory, run_id), f"worker_{counter}")
 
 def left_trees_hint(directories):
-	# the trees of simultaneous runs that are in these directories after this run, which removes its own. Named, not
-	# removed: whether the run is over cannot be told from here (it may be another host's)
+	# the trees of simultaneous runs that are in these directories after this run, which removes its own: folders named as
+	# iotest names them, by the date and time of a run. Named, not removed: whether the run is over cannot be told from
+	# here (it may be another host's)
 	trees = []
 	for directory in directories:
 		try:
 			names = os.listdir(directory)
 		except OSError:
 			continue
-		trees.extend(os.path.join(directory, name) for name in sorted(names) if name.startswith(SIMULTANEOUS_TREE))
+		trees.extend(os.path.join(directory, name) for name in sorted(names)
+			if re.fullmatch(re.escape(SIMULTANEOUS_TREE) + '[0-9_-]+', name))
 	if not trees:
 		return None
 	return f"Found the files of another simultaneous run: {', '.join(trees)}. Delete them, unless that run is still going."
@@ -1127,15 +1184,14 @@ def data_paths(directory, counter, role, simultaneous_run_id=None):
 
 def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zeros, unique=False, block_size=None, verify=False, errors=None):
 	# writes the files the next pass reads that are missing or of another size, before its clock starts, and leaves the
-	# others as they are: a plain worker's, or with run_id a simultaneous run's read files. With --verify only missing
-	# ones: a file that is there and has lost some of itself is for the read to report
+	# others as they are: a plain worker's, or with run_id a simultaneous run's read files
 	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify)
 	work_dir, file_path = data_paths(directory, counter, 'read', run_id)
 	failures = []
 	with WorkFolder(directory, work_dir, make=True) as folder:
 		for i in range(file_count):
 			file_name = file_path(i, file_count)
-			if existing_size(file_name) == file_size or (verify and os.path.lexists(file_name)):
+			if existing_size(file_name) == file_size:
 				continue
 			op_result = content.write(file_name, i, quiet=quiet, folder=folder)
 			if op_result[0] is None:
@@ -1263,6 +1319,7 @@ def start_and_join(processes):
 	sys.stderr.flush()
 	for p in processes:
 		p.start()
+	check_stopped()
 	for p in processes:
 		p.join()
 
@@ -1787,7 +1844,7 @@ def run_iotest(options, tl=None, **settings):
 		return run_passes(options, tl, process_counts, **settings)
 	finally:
 		if options.cleanup and process_counts:
-			cleanup_run(options, process_counts[0])
+			to_the_end(cleanup_run, options, process_counts[0])
 
 def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_write_count=None,
 		simultaneous_run_id=None, simultaneous_skip_layout=False, simultaneous_skip_cleanup=False,
@@ -1846,15 +1903,16 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 	if any(mode in ('write', 'random', 'read') for mode in modes):
 		# one os.stat per temp file, for the free-space check and for what has to be laid out before a pass reads it
 		scan = scan_worker_files(directories, process_count, file_count, file_size)
-		if verify and next(mode for mode in modes if mode in ('write', 'read', 'random', 'comprehensive')) == 'read':
-			# --verify asks whether the files an earlier run wrote are still there and whole: the read pass that comes
-			# first reports one that is not, and nothing is written in its place
-			scan = [(existing, 0) for existing, _ in scan]
 	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
 	missing = [counter for counter, (_, wrong) in enumerate(scan or []) if wrong]
+	# --verify asks whether the files an earlier run wrote are still there and whole: until a pass of this run has written
+	# them, a read reports one that is not, and nothing is written in its place (nor is room or memory for it needed)
+	checking = verify
+	if verify and next((mode for mode in modes if mode in ('write', 'read', 'random', 'comprehensive')), None) == 'read':
+		scan = [(existing, 0) for existing, _ in scan]
 	# a layout pass counts too: with -bs its workers hold more than the readers after it
-	process_memory = memory_per_process([*modes, 'layout'] if missing else modes, buffer_size, file_count,
-		options.timeline, read_size)
+	process_memory = memory_per_process([*modes, 'layout'] if any(wrong for _, wrong in scan or []) else modes, buffer_size,
+		file_count, options.timeline, read_size)
 	estimatedTotalMemory = process_memory * process_count
 	if modes == ['benchmark']:
 		file_count = 0
@@ -1884,11 +1942,6 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 		skip_layout=simultaneous_skip_layout, mountinfo_lines=mountinfo, scan=scan)
 	if not check_free_space(needed, tl, mountinfo, cow_extra=None if tuning_attempt else cow_extra):
 		sys.exit(1)
-	# recorded before any worker writes, so -cl after tuning also covers an attempt that
-	# never finished (Ctrl+C, a failing report write, ...)
-	process_counts.append(process_count)
-	if any(mode in WORKER_FILE_MODES for mode in modes):
-		note_worker_run(process_count)
 	if phyFreeMemory > 0 and estimatedTotalMemory > phyFreeMemory * 0.9:
 		tl.teeerror("Estimated total memory usage is more than 90% of the total non swap available memory.")
 		tl.teeerror("You may want to reduce the file size or the number of processes.")
@@ -1898,6 +1951,12 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 		tl.teelog(f"Exit now (press Ctrl+C) or iotest will continue anyway in {MEMORY_WARNING_PAUSE} seconds...",level='critical')
 		time.sleep(MEMORY_WARNING_PAUSE)
 		tl.teelog("Warning! Continuing anyway... ",level='warning')
+	# recorded before any worker writes, so -cl after tuning also covers an attempt that
+	# never finished (Ctrl+C, a failing report write, ...). Not before the pause: a run that is stopped
+	# there has written nothing, and the files are an earlier run's
+	process_counts.append(process_count)
+	if any(mode in WORKER_FILE_MODES for mode in modes):
+		note_worker_run(process_count)
 	with Manager() as manager:
 		# bench mark file generation performance first
 		results = manager.list()
@@ -1977,9 +2036,13 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 			if mode == 'benchmark':
 				continue
 			pass_index += 1
-			if mode in ('read', 'random') and missing and not lay_out(None, missing):
-				continue
-			if mode in ('write', 'read', 'random'):
+			if mode in ('write', 'random', 'comprehensive'):
+				checking = False
+			if mode == 'random' or (mode == 'read' and not checking):
+				if missing and not lay_out(None, missing):
+					continue
+				missing = []
+			elif mode == 'write':
 				missing = []
 			elif mode == 'comprehensive':
 				# it renames and deletes every file
@@ -2030,7 +2093,7 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 					warn_late_starts(tl, 'simultaneous', write_late + read_late, process_count)
 				finally:
 					if not simultaneous_skip_cleanup:
-						cleanup_simultaneous_tree(directories, run_id)
+						to_the_end(cleanup_simultaneous_tree, directories, run_id)
 						tl.teeprint("Simultaneous mode: cleaned up temporary files.")
 				continue
 			processes = []
@@ -2219,22 +2282,37 @@ def fewest_workers(run, counts, most):
 	# share their workers); most: how many there are together. run(attempt, counts) runs one attempt and returns the
 	# counts it ran with (a memory cut can lower them), how many times its target each reached, and the setting to
 	# return for it. The next attempt goes where that points: in proportion, rounded up, since a worker too few misses
-	# the target. The search ends close to the targets, when it points to counts already tried, or at the attempt limit
-	tried, best, fewest, close = [], None, None, False
+	# the target, but with every target reached at least halfway down to the most workers that missed: storage that a few
+	# workers fill is no slower with fewer, and in proportion the count would crawl down to them or stop above. The search
+	# ends close to the targets, when it points to counts already tried, or at the attempt limit
+	tried, missed, best, fewest, close = [], {}, None, None, False
 	for attempt in range(1, MAX_TUNING_ATTEMPTS + 1):
 		tried.append(counts)
 		counts, reached, setting = run(attempt, counts)
 		tried.append(counts)
 		total = sum(counts.values())
-		if min(reached.values()) >= 1 and (fewest is None or total <= fewest):
+		met = min(reached.values()) >= 1
+		if met and (fewest is None or total <= fewest):
 			best, fewest, close = setting, total, max(reached.values()) <= TUNING_TOLERANCE
 			if close:
 				break
-		counts = {role: math.ceil(count / reached[role]) for role, count in counts.items()}
-		total = sum(counts.values())
-		if total > most:
-			# more than there are: all there are, shared out as they asked, at least one each
-			counts = {role: max(count * most // total, 1) for role, count in counts.items()}
+		following = {}
+		for role, count in counts.items():
+			wanted = math.ceil(count / reached[role])
+			if reached[role] < 1:
+				missed[role] = count
+			elif met:
+				low = missed.get(role, 0)
+				if low >= count:
+					# a miss with more workers than now says nothing (noise, or the other role had more too)
+					low = 0
+				wanted = max(min(wanted, (low + count) // 2), low + 1)
+			following[role] = wanted
+		counts = following
+		if sum(counts.values()) > most:
+			# more than there are: all there are, between two roles in the ratio they asked for
+			shares = estimate_simultaneous_split(most, *counts.values()) if len(counts) == 2 else (most,)
+			counts = dict(zip(counts, shares))
 		if counts in tried:
 			break
 	return best, close
@@ -2244,7 +2322,7 @@ def accept_tuning(tl, setting, close, measured, targets):
 	tl.teeprint(f"{verdict}: {setting}, {format_throughput(measured, targets)}")
 
 def give_up_tuning(tl, process_count):
-	tl.teeerror(f"Cannot reach the target throughput with process_count={process_count} or less. Not increasing process_count.")
+	tl.teeerror(f"No attempt reached the target throughput, with process_count={process_count} at most. Not increasing process_count.")
 	sys.exit(1)
 
 def tune_process_count(options, tl, targets):
@@ -2291,11 +2369,15 @@ def tune_simultaneous(options, tl, targets):
 		f"({write_count} writers + {read_count} readers{' from target ratio' if both else ''})")
 	# the attempts need only the simultaneous pass, whatever passes the final run has beside it
 	attempt_options = options.replace(modes=['simultaneous'])
+	workers = max_pc
 	def run(attempt, counts):
+		nonlocal workers
 		# with one target its role is tuned, and the other role has the other workers
-		process_count = sum(counts.values()) if both else max_pc
-		writers = counts['write'] if 'write' in counts else process_count - counts['read']
+		process_count = sum(counts.values()) if both else workers
+		writers = counts['write'] if 'write' in counts else max(process_count - counts['read'], 1)
 		result = _run_tuning_main(attempt_options, tl, process_count, writers, simultaneous_session=sim_session)
+		# the memory check may have cut it: the next split is of the workers that ran
+		workers = min(workers, result['process_count'])
 		measured = measure_roles(result, ('write', 'read'), tl)
 		ran = result['mode_process_counts']
 		tl.teeprint(f"tpt attempt {attempt}: pc={result['process_count']} ({ran['write']}w+{ran['read']}r) "
@@ -2322,7 +2404,7 @@ def tune_simultaneous(options, tl, targets):
 		accept_tuning(tl, f"{write_count} writers + {read_count} readers", close, measured, targets)
 		_finalize_tuning_run(options, tl, write_count + read_count, write_count, simultaneous_session=sim_session)
 	finally:
-		cleanup_simultaneous_tree(directories, run_id)
+		to_the_end(cleanup_simultaneous_tree, directories, run_id)
 		tl.teeprint("Simultaneous mode: cleaned up temporary files.")
 
 def tune_for_targets(options, tl, write_target, read_target):
@@ -2343,7 +2425,7 @@ def tune_for_targets(options, tl, write_target, read_target):
 		tune(options.replace(cleanup=False), tl, targets)
 	finally:
 		if options.cleanup:
-			cleanup_worker_files(options.directories, largest_worker_run, options.file_count)
+			to_the_end(cleanup_run, options, largest_worker_run)
 
 def parse_size_arg(size_arg, unitless_as_mb=True):
 	size_arg = str(size_arg).strip().lower()
@@ -2527,9 +2609,8 @@ def climain():
 	finally:
 		# however the run ended. Its workers have; the manager may just have been starting when it was stopped
 		end_processes(multiprocessing.active_children())
-		hints = [left_trees_hint(options.directories)]
-		if not options.cleanup:
-			hints.append(leftover_hint(options.directories, largest_worker_run, options.file_count))
+		# after -cl too: a clean-up that was cut short (a second Ctrl+C) leaves files
+		hints = left_trees_hint(options.directories), leftover_hint(options.directories, largest_worker_run, options.file_count)
 		for hint in filter(None, hints):
 			tl.teeprint(hint)
 	if result is not None and (total_failed_ops(result) or result['report_errors']):
