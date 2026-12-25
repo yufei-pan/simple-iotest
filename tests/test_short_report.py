@@ -1,4 +1,7 @@
 import socket
+import sys
+
+import pytest
 
 
 def test_short_report_is_posted_as_json(run_main, webhook):
@@ -60,3 +63,39 @@ def test_gives_up_after_the_first_failed_send(run_main, rec_tl):
     failures = [m for m in rec_tl.printed if "Failed to send short report" in m]
     assert len(failures) == 1
     assert "1 more" in failures[0]
+
+
+# an address with a user and a password in it
+WITH_USER = "http://{}:{}@127.0.0.1:9/hook/1234".format("someone", "hushhush")
+
+
+@pytest.mark.parametrize("address,host", [
+    ("https://hooks.example/hook/1234?and=query", "hooks.example"),
+    (WITH_USER, "127.0.0.1:9"),
+    ("127.0.0.1:9/hook/1234", "127.0.0.1:9"),
+    ("http://[::1]:9/hook/1234", "[::1]:9"),
+    # no host to name
+    ("http:///hook/1234", "the -addr address"),
+    ("http://[::1/hook/1234", "the -addr address"),
+])
+def test_an_address_is_named_by_its_host_and_port(iotest_mod, address, host):
+    assert iotest_mod.address_host(address) == host
+
+
+@pytest.mark.parametrize("address", [WITH_USER, "http://127.0.0.1:9/hook/1234 with a space",
+                                     "http://127.0.0.1:port/hook/1234", "http://[::1/hook/1234", "nothing://127.0.0.1:9/hook/1234"])
+def test_messages_name_only_the_host_of_the_address(run_main, rec_tl, address):
+    result = run_main(["write"], message_end_point_address=address, tl=rec_tl)
+    assert result["outResults"]["write"]
+    (failure,) = [m for m in rec_tl.messages if "Failed to send short report" in m]
+    assert not [part for part in ("hook", "1234", "someone", "hushhush") if part in failure]
+
+
+def test_the_log_names_only_the_host_of_the_address(iotest_mod, rec_tl, monkeypatch, tmp_path):
+    monkeypatch.setattr(iotest_mod.Tee_Logger, "teeLogger", lambda **k: rec_tl)
+    monkeypatch.setattr(sys, "argv", ["iotest", "-fs", "1k", "-fc", "1", "-pc", "1", "-bt", "1", "-nr", "-d", str(tmp_path),
+                                      "-addr", WITH_USER])
+    iotest_mod.climain()
+    (arguments,) = [m for m in rec_tl.logged if m.startswith("Arguments: ")]
+    assert "'message_end_point_address': '127.0.0.1:9'" in arguments
+    assert not [m for m in rec_tl.messages if "hushhush" in m or "/hook/1234" in m]

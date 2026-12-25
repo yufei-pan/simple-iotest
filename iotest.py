@@ -1392,20 +1392,29 @@ def post_short_report(message_end_point_address, content):
 	with urllib.request.urlopen(request, timeout=SHORT_REPORT_TIMEOUT):
 		pass
 
+def full_address(address):
+	# curl assumed http:// for a bare host:port/path; keep accepting those
+	return address if '://' in address else 'http://' + address
+
+def address_host(address):
+	# what the log and the messages name of an -addr: its host and port, never the rest of it
+	try:
+		return urllib.parse.urlsplit(full_address(address)).netloc.rpartition('@')[2] or 'the -addr address'
+	except ValueError:
+		return 'the -addr address'
+
 def send_short_reports(message_end_point_address, short_reports, tl):
 	# a notification failure must not cost the results, so this runs after the report is out
-	if '://' not in message_end_point_address:
-		# curl assumed http:// for a bare host:port/path; keep accepting those
-		message_end_point_address = 'http://' + message_end_point_address
-	host = urllib.parse.urlsplit(message_end_point_address).netloc or message_end_point_address
 	for sent, short_report in enumerate(short_reports):
 		try:
-			post_short_report(message_end_point_address, short_report)
+			post_short_report(full_address(message_end_point_address), short_report)
 		except Exception as e:
 			# the rest would most likely fail the same way, each after a full timeout
 			skipped = len(short_reports) - sent - 1
 			skipped_note = f" (skipping {skipped} more)" if skipped else ""
-			tl.teeerror(f"Failed to send short report to {host}: {e}{skipped_note}")
+			# the network's and the server's errors are OSErrors; the others are about the address, and quote it
+			reason = e if isinstance(e, OSError) else f"{type(e).__name__}, is the address right?"
+			tl.teeerror(f"Failed to send short report to {address_host(message_end_point_address)}: {reason}{skipped_note}")
 			return
 
 # data buffers a worker holds in a pass of each mode, as (file content, read buffers): its file content (writers,
@@ -2428,7 +2437,10 @@ def climain():
 	if args.no_log:
 		args.log_directory = '/dev/null'
 	tl = Tee_Logger.teeLogger(systemLogFileDir=args.log_directory,programName='iotest',compressLogAfterMonths=1,deleteLogAfterYears=3,suppressPrintout=args.stealth,noLog=args.no_log,in_place_compression=True)
-	tl.info(f'Arguments: {vars(args)}')
+	logged_args = dict(vars(args))
+	if args.message_end_point_address:
+		logged_args['message_end_point_address'] = address_host(args.message_end_point_address)
+	tl.info(f'Arguments: {logged_args}')
 	file_size_specified = args.file_size is not None
 	file_count_specified = args.file_count is not None
 	process_count_specified = args.process_count is not None
