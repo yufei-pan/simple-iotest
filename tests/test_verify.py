@@ -66,7 +66,7 @@ def test_the_trailer_is_the_crc_of_the_bytes_before_it(iotest_mod, tmp_path, blo
 @pytest.mark.parametrize("block_size", [None, 300])
 @pytest.mark.parametrize("modes", [["write", "read"], ["read"], ["random"], ["comprehensive"]])
 def test_every_mode_writes_and_checks_the_trailer(run_main, iotest_mod, work_dir, modes, block_size):
-    # ["read"] on an empty directory recreates its files before reading them
+    # ["read"] in an empty directory lays its files out first
     result = run_main(modes, process_count=2, file_count=2, file_size=1024, zeros=False, verify=True,
         block_size=block_size)
     assert iotest_mod.total_failed_ops(result) == 0
@@ -186,7 +186,7 @@ def test_simultaneous_tuning_lays_out_with_verify(iotest_mod, work_dir, rec_tl, 
         seen.append(args[-1])
         raise Stop
 
-    monkeypatch.setattr(iotest_mod, "run_simultaneous_layout", spy)
+    monkeypatch.setattr(iotest_mod, "run_layout", spy)
     options = iotest_mod.RunOptions(file_size=8192, file_count=1, process_count=2, directories=str(work_dir),
         modes=["simultaneous"], no_report=True, benchmark_time=1, verify=True)
     with pytest.raises(Stop):
@@ -246,7 +246,7 @@ def test_comprehensive_passes_verify_to_its_read(run_main, iotest_mod, monkeypat
 
 @pytest.mark.patches_workers
 def test_simultaneous_readers_detect_a_flipped_layout_byte(run_main, iotest_mod, work_dir, monkeypatch):
-    real = iotest_mod.layout_read_worker
+    real = iotest_mod.layout_worker
 
     def corrupting(file_count, file_size, base_directory, run_id, counter, *args, **kwargs):
         real(file_count, file_size, base_directory, run_id, counter, *args, **kwargs)
@@ -254,7 +254,7 @@ def test_simultaneous_readers_detect_a_flipped_layout_byte(run_main, iotest_mod,
         for name in sorted(os.listdir(worker_dir)):
             flip(Path(worker_dir) / name, 0)
 
-    monkeypatch.setattr(iotest_mod, "layout_read_worker", corrupting)
+    monkeypatch.setattr(iotest_mod, "layout_worker", corrupting)
     result = run_main(["simultaneous"], process_count=2, file_count=2, file_size=1024, verify=True)
     failed = [e for errors in result["failedOps"].values() for e in errors]
     assert failed and all("CRC-32 mismatch" in e for e in failed)

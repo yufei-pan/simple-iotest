@@ -135,7 +135,7 @@ def test_layout_section_has_no_content_warnings(iotest_mod):
         "*" * 80,
         "Report for layout mode:",
         "Failed layout ops:      \t1 of 6, first error: boom",
-        "Layout writes are not timed, and the timed simultaneous pass did not run.",
+        "Layout writes are not timed, and the timed pass that reads these files did not run.",
         "-" * 80,
     ]
     write = iotest_mod.format_key_report("write", stats, (0, 0.0), None, True, ["Note: dedup"])

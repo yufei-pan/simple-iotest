@@ -22,9 +22,9 @@ def test_data_helpers_return_error_text_on_failure(iotest_mod, tmp_path, helper)
     if helper == "create_file":
         result = iotest_mod.create_file(str(blocker), b"\x00" * 64, 64, quiet=True)
     else:
-        # the read recreates the file it does not find, and that write fails
-        result = iotest_mod.read_file(str(blocker), 64, quiet=True,
-            recreate=lambda name: iotest_mod.create_file(name, b"\x00" * 64, 64, quiet=True))
+        result = iotest_mod.read_file(str(blocker), 64, quiet=True)
+        assert result == (None, f"{blocker} is missing or not 64 bytes")
+        return
     op = iotest_mod.op_time(result)
     assert isinstance(op, str)
     assert in_error(blocker) in op
@@ -172,18 +172,20 @@ def test_dead_comprehensive_worker_fails_every_step(run_main, work_dir):
         "write": 2, "move": 2, "stat": 2, "read": 2}
 
 
-def test_failed_recreate_reports_the_write_error(iotest_mod, tmp_path):
-    # read_file recreates a missing file first; if that write fails, its error is the real cause
-    def recreate(file_name):
-        return None, "OSError: [Errno 28] No space left on device"
-
-    op = iotest_mod.op_time(iotest_mod.read_file(str(tmp_path / "missing.bin"), 64, quiet=True, recreate=recreate))
-    assert isinstance(op, str)
-    assert "No space left on device" in op
+@pytest.mark.parametrize("mode", ["read", "random"])
+def test_a_file_that_cannot_be_laid_out_is_reported_and_its_pass_skipped(run_main, iotest_mod, work_dir, rec_tl, mode):
+    # the write's error says why the file is not there; a read of the rest would be another benchmark
+    blocker = block_with_dir(work_dir / "0000" / "temp_2.bin")
+    result = run_main([mode, "index"], process_count=2, file_count=2, tl=rec_tl)
+    assert set(result["outResults"]) == {"layout", "index"}
+    (error,) = result["failedOps"]["layout"]
+    assert in_error(blocker) in error
+    assert iotest_mod.total_failed_ops(result) == 1
+    assert "Failed layout ops:      \t1 of 4, first error: " + error in "\n".join(rec_tl.printed)
 
 
 @pytest.mark.parametrize("present", [None, 63, "dir"])
-def test_without_recreate_a_missing_or_wrong_size_file_fails_the_read(iotest_mod, tmp_path, present):
+def test_a_missing_or_wrong_size_file_fails_the_read(iotest_mod, tmp_path, present):
     target = tmp_path / "f.bin"
     if present == "dir":
         target.mkdir()

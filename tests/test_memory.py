@@ -90,76 +90,45 @@ def test_simultaneous_reader_reuses_one_read_buffer(iotest_mod, work_dir, monkey
 
 
 @pytest.mark.parametrize(
-    "modes,read_recreates,contents,reads",
+    "modes,contents,reads",
     [
-        (["write"], False, 1, 0),
+        (["write"], 1, 0),
         # index and meta move no data
-        (["index"], False, 0, 0),
-        (["meta"], False, 0, 0),
-        (["index", "meta"], False, 0, 0),
-        (["index", "write"], False, 1, 0),
-        (["meta", "read"], True, 1, 1),
+        (["index"], 0, 0),
+        (["meta"], 0, 0),
+        (["index", "meta"], 0, 0),
+        (["index", "write"], 1, 0),
         # the generation benchmark's processes each hold file content
-        (["benchmark"], False, 1, 0),
-        # read workers hold only their read buffer, unless they have files to recreate
-        (["read"], False, 0, 1),
-        (["read"], True, 1, 1),
+        (["benchmark"], 1, 0),
+        # read workers hold only their read buffer; the workers of a layout pass before them hold file content
+        (["read"], 0, 1),
+        (["read", "layout"], 1, 0),
         # the write pass holds more: file content is never smaller than a read buffer
-        (["write", "read"], False, 1, 0),
+        (["write", "read"], 1, 0),
         # a writer or a reader, counted as a writer
-        (["simultaneous"], False, 1, 0),
+        (["simultaneous"], 1, 0),
         # these workers write and read, so they hold file content and a read buffer
-        (["comprehensive"], False, 1, 1),
-        (["random"], False, 1, 1),
+        (["comprehensive"], 1, 1),
+        (["random"], 1, 1),
     ],
 )
-def test_buffer_memory_per_mode(iotest_mod, modes, read_recreates, contents, reads):
+def test_buffer_memory_per_mode(iotest_mod, modes, contents, reads):
     # the most any one pass holds: file content (the whole file, or with -bs the chunk pool) and read buffers
     # (the whole file, or one block) count at their own sizes
-    assert iotest_mod.buffer_memory(modes, 1000, 1, read_recreates) == contents * 1000 + reads
-    assert iotest_mod.buffer_memory(modes, 1, 1, read_recreates) == contents + reads
+    assert iotest_mod.buffer_memory(modes, 1000, 1) == contents * 1000 + reads
+    assert iotest_mod.buffer_memory(modes, 1, 1) == contents + reads
 
 
-@pytest.mark.parametrize(
-    "modes,expected",
-    [
-        # as found: worker 1 has a missing or wrong-size file
-        (["read"], {0: [False, True, False]}),
-        # the write pass creates the files first...
-        (["write", "read"], {1: [False] * 3}),
-        # ...but not when it runs after the read
-        (["read", "write"], {0: [False, True, False]}),
-        # a comprehensive pass renames and deletes every file, and the last pass before a read decides
-        (["comprehensive", "read"], {1: [True] * 3}),
-        (["write", "comprehensive", "read"], {2: [True] * 3}),
-        (["comprehensive", "write", "read"], {2: [False] * 3}),
-        (["random", "read"], {1: [False] * 3}),
-        # a read pass recreates what it does not find, so a later one finds everything
-        (["read", "read"], {0: [False, True, False], 1: [False] * 3}),
-        (["read", "comprehensive", "read"], {0: [False, True, False], 2: [True] * 3}),
-        (["index", "meta", "read"], {2: [False, True, False]}),
-        (["write"], {}),
-    ],
-)
-def test_read_pass_recreates(iotest_mod, modes, expected):
-    scan = [(1024, 0), (0, 1), (1024, 0), (0, 1)]
-    assert iotest_mod.read_pass_recreates(modes, scan, 3) == expected
-
-
-@pytest.mark.parametrize("prepared", [True, False])
-def test_memory_guard_counts_read_buffers(run_main, iotest_mod, monkeypatch, prepared):
-    # just enough for 4 read workers that hold only a read buffer (every file is present); on a
-    # fresh directory they also need content to recreate the files, so fewer fit
-    read_only = iotest_mod.memory_per_process(["read"], 1024, 1)
-    recreating = iotest_mod.memory_per_process(["read"], 1024, 1, read_recreates=True)
-    available = int(4 * read_only) + 1
-    expected_pc = 4 if prepared else int(available // recreating)
-    assert expected_pc < 4 or prepared
+@pytest.mark.parametrize("prepared,block_size,expected_pc", [(True, None, 4), (False, None, 4), (True, 128, 4), (False, 128, 1)])
+def test_memory_guard_counts_read_buffers_and_the_layout_before_them(run_main, iotest_mod, monkeypatch, prepared, block_size, expected_pc):
+    # just enough for 4 read workers, which hold only a read buffer. A layout pass runs before them, not in them: its
+    # workers hold a file each, no more than the readers do, unless the readers go block by block
+    available = int(4 * iotest_mod.memory_per_process(["read"], 1024, 1, read_size=block_size)) + 1
     if prepared:
         run_main(["write"], process_count=4)
     monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (available, 0))
-    result = run_main(["read"], process_count=4)
+    result = run_main(["read"], process_count=4, block_size=block_size)
     assert result["process_count"] == expected_pc
 
 
@@ -210,17 +179,22 @@ def test_memory_cut_says_nothing_when_the_floor_keeps_the_count(run_main, iotest
 
 def test_read_worker_holds_only_its_read_buffer(iotest_mod, work_dir):
     iotest_mod.worker(2, 4 * MiB, str(work_dir), [], "write", "0", True, True, 0)
-    # every file exists, so no random content is generated for recreating them
     peak = traced_peak(iotest_mod.worker, 2, 4 * MiB, str(work_dir), [], "read", "0", True, False, 0)
     assert peak < 1.5 * 4 * MiB
 
 
-def test_read_worker_recreates_missing_files_on_demand(iotest_mod, work_dir):
+def test_a_layout_worker_writes_only_what_a_read_would_not_find(iotest_mod, work_dir):
+    iotest_mod.worker(3, 4096, str(work_dir), [], "write", "0", True, False, 0)
+    files = [work_dir / "0" / f"temp_{i}.bin" for i in (1, 2, 3)]
+    files[1].unlink()
+    files[2].write_bytes(b"short")
+    before = files[0].read_bytes(), files[0].stat().st_mtime_ns
+    iotest_mod.layout_worker(3, 4096, str(work_dir), None, "0", True, False)
+    assert [p.stat().st_size for p in files] == [4096] * 3
+    assert (files[0].read_bytes(), files[0].stat().st_mtime_ns) == before
     results = []
     iotest_mod.worker(2, 4096, str(work_dir), results, "read", "0", True, False, 0)
-    samples = list(iotest_mod.result_samples(results))
-    assert len(samples) == 2 and not any(isinstance(s, str) for s in samples)
-    assert [p.stat().st_size for p in sorted((work_dir / "0").glob("temp_*.bin"))] == [4096, 4096]
+    assert not [s for s in iotest_mod.result_samples(results) if isinstance(s, str)]
 
 
 def test_index_worker_holds_no_file_data(iotest_mod, work_dir):
@@ -229,7 +203,7 @@ def test_index_worker_holds_no_file_data(iotest_mod, work_dir):
 
 
 def test_simultaneous_reader_holds_only_its_read_buffer(iotest_mod, work_dir, rec_tl):
-    iotest_mod.run_simultaneous_layout(2, 4 * MiB, [str(work_dir)], "t", 1, True, True, rec_tl)
+    iotest_mod.run_layout(2, 4 * MiB, [str(work_dir)], "t", [0], True, True, rec_tl)
     peak = traced_peak(iotest_mod.worker, 2, 4 * MiB, str(work_dir), [], "read", iotest_mod.worker_counter_name(0),
         True, False, 0, simultaneous_run_id="t")
     assert peak < 1.5 * 4 * MiB
@@ -239,8 +213,8 @@ def test_simultaneous_reader_holds_only_its_read_buffer(iotest_mod, work_dir, re
     "modes,prepared,skipped",
     [
         (["read"], True, True),
-        # a fresh directory: read workers generate content to recreate files up front
-        (["read"], False, False),
+        # the layout pass before it has no start barrier to be ready for
+        (["read"], False, True),
         (["index"], False, True),
         (["write"], False, False),
         (["write", "read"], False, False),
@@ -254,22 +228,8 @@ def test_generation_benchmark_runs_only_when_workers_generate_data(run_main, rec
     assert any("Skipping file generation benchmark" in m for m in rec_tl.printed) == skipped
 
 
-def test_read_worker_that_will_recreate_generates_before_the_start_barrier(iotest_mod, work_dir, monkeypatch):
-    # generating inside the timed window would count CPU work as read time
-    made_at = []
-    real = iotest_mod.make_file_content
-    monkeypatch.setattr(iotest_mod, "make_file_content",
-        lambda *a, **k: made_at.append(iotest_mod.time.perf_counter()) or real(*a, **k))
-    # the start goes in on shared_clock(); the worker's own clock is perf_counter()
-    start, local_start = iotest_mod.shared_clock() + 0.3, iotest_mod.time.perf_counter() + 0.3
-    iotest_mod.worker(1, 4096, str(work_dir), [], "read", "0", True, True, start, False, True)
-    assert len(made_at) == 1
-    assert made_at[0] < local_start
-
-
 def test_memory_cut_keeps_the_files_of_the_first_workers(run_main, iotest_mod, monkeypatch):
-    # a -pc 12 write leaves 0000..0011. The memory fits 9 read-only workers: they are 0000..0008,
-    # whose files are all there, so none of them holds content to recreate files
+    # a -pc 12 write leaves 0000..0011. The memory fits 9 workers: they are 0000..0008, whose files are all there
     read_only = iotest_mod.memory_per_process(["read"], 1024, 1)
     available = int(9 * read_only) + 1
     run_main(["write"], process_count=12)
@@ -286,16 +246,15 @@ def test_worker_names_do_not_depend_on_the_process_count(iotest_mod):
 
 
 def test_a_read_at_a_smaller_process_count_finds_the_files_of_a_larger_write(run_main, work_dir, rec_tl):
-    # -t 12 then -t 9 used to look for 0..8 instead of the 00..11 the write left, and recreate every
-    # file inside the timed read pass
+    # -t 12 then -t 9 used to look for 0..8 instead of the 00..11 the write left, and write every file anew
     run_main(["write"], process_count=12, file_count=2)
     written = {p: p.stat().st_mtime_ns for p in work_dir.rglob("temp_*.bin")}
     assert sorted({p.parent.name for p in written}) == [f"{c:04d}" for c in range(12)]
     result = run_main(["read"], process_count=9, file_count=2, tl=rec_tl)
     assert len(result["outResults"]["read"]) == 18
     assert {p: p.stat().st_mtime_ns for p in work_dir.rglob("temp_*.bin")} == written
-    # nothing to recreate, so no content to generate
-    assert any("Skipping file generation benchmark" in m for m in rec_tl.printed)
+    # every file is there: no layout pass
+    assert not any("Layout pass" in m for m in rec_tl.printed)
 
 
 def test_every_mode_has_its_per_op_figures(iotest_mod):
@@ -359,92 +318,82 @@ def test_memory_guard_counts_the_ops_of_a_meta_run(run_main, iotest_mod, monkeyp
     assert "Reducing the number of processes to 2" in rec_tl.printed
 
 
-def spy_worker_args(iotest_mod, monkeypatch):
-    # the arguments of every plain worker started, by pass: (mode, counter name, recreates)
+def spy_passes(iotest_mod, monkeypatch):
+    # the workers started, pass by pass: (what they do, which of them)
     seen = []
     real = iotest_mod.Process
 
     def process(target, args):
-        if target is iotest_mod.worker:
-            seen.append((args[4], args[5], args[10]))
+        if target in (iotest_mod.worker, iotest_mod.layout_worker):
+            what, counter = (args[4], args[5]) if target is iotest_mod.worker else ("layout", args[4])
+            if not seen or seen[-1][0] != what or counter in seen[-1][1]:
+                seen.append((what, []))
+            seen[-1][1].append(counter)
         return real(target=target, args=args)
 
     monkeypatch.setattr(iotest_mod, "Process", process)
     return seen
 
 
-def read_recreates_by_worker(seen):
-    return [recreates for mode, _, recreates in seen if mode == "read"]
+BOTH = ["0000", "0001"]
 
 
 @pytest.mark.parametrize(
-    "modes,recreates",
+    "modes,layout_before",
     [
-        # a comprehensive pass renames and deletes every file it writes
-        (["comprehensive", "read"], True),
-        (["write", "comprehensive", "read"], True),
+        # as found: worker 0001 has a file missing
+        (["read"], {0: ["0001"]}),
+        (["random"], {0: ["0001"]}),
+        (["index", "read"], {1: ["0001"]}),
+        # laid out once
+        (["read", "read"], {0: ["0001"]}),
+        (["random", "read"], {0: ["0001"]}),
+        # a write pass before it writes every file, one after it does not help
+        (["write", "read"], {}),
+        (["read", "write"], {0: ["0001"]}),
+        # a comprehensive pass renames and deletes every file
+        (["comprehensive", "read"], {1: BOTH}),
+        (["write", "comprehensive", "read"], {2: BOTH}),
+        (["read", "comprehensive", "random"], {0: ["0001"], 2: BOTH}),
         # the last pass before the read decides
-        (["comprehensive", "write", "read"], False),
-        (["write", "read"], False),
+        (["comprehensive", "write", "read"], {}),
+        (["write"], {}),
+        (["comprehensive"], {}),
     ],
 )
-def test_read_after_comprehensive_prepares_content_before_the_barrier(run_main, iotest_mod, work_dir, monkeypatch,
-                                                                       modes, recreates):
-    seen = spy_worker_args(iotest_mod, monkeypatch)
+def test_only_what_a_reading_pass_would_not_find_is_laid_out(run_main, iotest_mod, work_dir, monkeypatch, modes, layout_before):
+    run_main(["write"], process_count=2, file_count=2)
+    (work_dir / "0001" / "temp_2.bin").unlink()
+    seen = spy_passes(iotest_mod, monkeypatch)
     result = run_main(modes, process_count=2, file_count=2)
     assert iotest_mod.total_failed_ops(result) == 0
-    assert read_recreates_by_worker(seen) == [recreates, recreates]
-    assert len(list(work_dir.rglob("temp_*.bin"))) == 4
+    expected = []
+    for index, mode in enumerate(modes):
+        if index in layout_before:
+            expected.append(("layout", layout_before[index]))
+        expected.append((mode, BOTH))
+    assert seen == expected
 
 
-def test_only_workers_with_missing_or_wrong_size_files_recreate(run_main, iotest_mod, work_dir, monkeypatch):
+def test_only_missing_and_wrong_size_files_are_written_for_a_read(run_main, iotest_mod, work_dir, monkeypatch):
     run_main(["write"], process_count=4, file_count=2)
     (work_dir / "0001" / "temp_2.bin").unlink()
     (work_dir / "0003" / "temp_1.bin").write_bytes(b"short")
-    seen = spy_worker_args(iotest_mod, monkeypatch)
+    before = {p: p.stat().st_mtime_ns for p in work_dir.rglob("temp_*.bin")}
+    del before[work_dir / "0003" / "temp_1.bin"]
+    assert len(before) == 6
+    seen = spy_passes(iotest_mod, monkeypatch)
     result = run_main(["read"], process_count=4, file_count=2)
     assert iotest_mod.total_failed_ops(result) == 0
-    assert read_recreates_by_worker(seen) == [False, True, False, True]
-
-
-def test_memory_estimate_counts_a_second_buffer_only_for_recreating_workers(run_main, iotest_mod, work_dir,
-                                                                             monkeypatch, rec_tl):
-    run_main(["write"], process_count=3)
-    (work_dir / "0001" / "temp_1.bin").unlink()
-    read_only = iotest_mod.memory_per_process(["read"], 1024, 1)
-    recreating = iotest_mod.memory_per_process(["read"], 1024, 1, read_recreates=True)
-    estimate = 2 * read_only + recreating
-    # just the estimate in RAM: under 90 % of it would warn (and pause, skipped here) without cutting the count
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (int(estimate) + 1, 0))
-    result = run_main(["read"], process_count=3, tl=rec_tl)
-    assert result["process_count"] == 3
-    assert f"Estimated total memory usage: {iotest_mod.format_bytes(estimate)}B" in rec_tl.printed
-
-
-def test_memory_cut_counts_the_first_workers_that_fit(run_main, iotest_mod, work_dir, monkeypatch):
-    # worker 0000's files are missing: it needs room for two buffers, the others for one
-    run_main(["write"], process_count=4)
-    (work_dir / "0000" / "temp_1.bin").unlink()
-    read_only = iotest_mod.memory_per_process(["read"], 1024, 1)
-    recreating = iotest_mod.memory_per_process(["read"], 1024, 1, read_recreates=True)
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (int(recreating + 2 * read_only) + 1, 0))
-    assert run_main(["read"], process_count=4)["process_count"] == 3
-
-
-def test_fitting_process_count(iotest_mod):
-    fit = iotest_mod.fitting_process_count
-    assert fit([2, 1, 1, 1], 4) == 3
-    assert fit([2, 1, 1, 1], 5) == 4
-    assert fit([2, 1, 1, 1], 1) == 1
-    assert fit([3, 3, 3], 8.9) == 2
-    assert fit([2, 1, 1, 1], 1, 2) == 2
-    assert fit([2, 1, 1, 1], 4, 2) == 3
+    assert seen == [("layout", ["0001", "0003"]), ("read", ["0000", "0001", "0002", "0003"])]
+    after = {p: p.stat().st_mtime_ns for p in work_dir.rglob("temp_*.bin")}
+    assert len(after) == 8
+    # what was right is not written anew
+    assert {p: after[p] for p in before} == before
 
 
 def test_startup_stats_every_worker_file_once(run_main, iotest_mod, work_dir, monkeypatch):
-    # isfile + getsize for the recreate check and two more for the free-space check used to be four per file,
+    # isfile + getsize for what is missing and two more for the free-space check used to be four per file,
     # and a memory cut walked them again
     run_main(["write"], process_count=3, file_count=4)
     stats = []
@@ -481,7 +430,7 @@ def test_scan_worker_files(iotest_mod, work_dir):
 
 
 def test_every_mode_has_its_buffer_count(iotest_mod):
-    assert set(iotest_mod.BUFFER_COPIES) == set(iotest_mod.OPS_PER_FILE) | {"benchmark"}
+    assert set(iotest_mod.BUFFER_COPIES) == set(iotest_mod.OPS_PER_FILE) | {"benchmark", "layout"}
 
 
 def test_index_and_meta_runs_reserve_no_buffer_memory(iotest_mod):

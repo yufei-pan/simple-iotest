@@ -147,7 +147,7 @@ def test_cli_cleanup_flag(tmp_path):
 
 
 def test_read_counts_the_files_it_must_create(run_main, work_dir, iotest_mod, monkeypatch):
-    # read_file recreates a missing file at full size before reading it
+    # the layout pass before a read writes each missing file at full size
     fake_free(iotest_mod, monkeypatch, 1000)
     with pytest.raises(SystemExit):
         run_main(["read"])
@@ -163,7 +163,7 @@ def test_read_of_existing_files_needs_no_space(run_main, work_dir, iotest_mod, m
 
 def test_simultaneous_tuning_checks_space_before_its_layout(iotest_mod, work_dir, rec_tl, monkeypatch, tiny):
     layouts = []
-    monkeypatch.setattr(iotest_mod, "run_simultaneous_layout", lambda *a, **k: layouts.append(a))
+    monkeypatch.setattr(iotest_mod, "run_layout", lambda *a, **k: layouts.append(a))
     fake_free(iotest_mod, monkeypatch, 1000)
     options = iotest_mod.RunOptions(file_size=1024, file_count=2, process_count=2, directories=str(work_dir),
         modes=["simultaneous"], quiet=True, zeros=True, no_report=True, benchmark_time=tiny["benchmarkTime"])
@@ -174,7 +174,7 @@ def test_simultaneous_tuning_checks_space_before_its_layout(iotest_mod, work_dir
 
 
 def test_tuning_cleans_up_only_after_the_last_attempt(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, tiny):
-    # deleting files between attempts would make the next read attempt recreate them inside its timing
+    # deleting files between attempts would make every read attempt lay them out again
     run_main(["write"], process_count=2, file_count=2)
     events = []
     real_attempt, real_cleanup = iotest_mod._run_tuning_main, iotest_mod.cleanup_worker_files
@@ -256,7 +256,7 @@ def test_disk_check_comes_before_the_memory_pause(run_main, iotest_mod, monkeypa
 def test_simultaneous_attempts_rely_on_the_tuners_upfront_check(iotest_mod, work_dir, rec_tl, monkeypatch):
     # attempts overwrite the writer files of earlier attempts, which still hold their space;
     # counting them again as new could stop tuning half way with a false "not enough space"
-    iotest_mod.run_simultaneous_layout(1, 1024, [str(work_dir)], "r", 1, True, True, rec_tl)
+    iotest_mod.run_layout(1, 1024, [str(work_dir)], "r", [0], True, True, rec_tl)
     fake_free(iotest_mod, monkeypatch, 0)
     result = iotest_mod.main(1024, 1, 2, str(work_dir), ["simultaneous"], True, True, tl=rec_tl,
         no_report=True, benchmarkTime=1, simultaneous_run_id="r", simultaneous_skip_layout=True)

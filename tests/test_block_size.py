@@ -388,7 +388,7 @@ def test_workers_hold_a_chunk_pool_and_block_sized_read_buffers(iotest_mod, work
 
 def test_simultaneous_and_layout_workers_hold_a_chunk_pool_or_a_block_sized_read_buffer(iotest_mod, work_dir, monkeypatch):
     shrink_pool(iotest_mod, monkeypatch)
-    peaks = [traced_peak(iotest_mod.layout_read_worker, 2, 8 * MiB, str(work_dir), "t", "0", True, False,
+    peaks = [traced_peak(iotest_mod.layout_worker, 2, 8 * MiB, str(work_dir), "t", "0", True, False,
         block_size=64 * KiB)]
     for role in ("write", "read"):
         results = []
@@ -426,7 +426,7 @@ def test_chunked_simultaneous_writer_and_layout_files_share_no_block(run_main, w
     assert all_unique(*files)
 
 
-def test_chunked_read_recreates_missing_files_whole_and_unique(run_main, iotest_mod, work_dir):
+def test_a_chunked_read_lays_missing_files_out_whole_and_unique(run_main, iotest_mod, work_dir):
     result = run_main(["read"], file_count=2, file_size=8192, zeros=True, unique=True, block_size=1000)
     assert iotest_mod.total_failed_ops(result) == 0
     files = worker_files(work_dir)
@@ -453,12 +453,12 @@ def test_the_memory_estimate_counts_the_shipped_pool_per_writer(run_main, iotest
     class Stop(Exception):
         pass
 
-    def spy(modes, buffer_size, file_count, recreates, timeline=False, read_size=None):
+    def spy(modes, buffer_size, file_count, timeline=False, read_size=None):
         seen.append((buffer_size, read_size))
         raise Stop
 
     seen = []
-    monkeypatch.setattr(iotest_mod, "workers_memory", spy)
+    monkeypatch.setattr(iotest_mod, "memory_per_process", spy)
     with pytest.raises(Stop):
         run_main(["write", "read"], file_size=file_size, block_size=block_size)
     assert seen == [(pool, block_size or file_size)]
@@ -470,7 +470,8 @@ def test_memory_estimate_counts_the_chunk_pool_and_the_block_sized_read_buffer(i
     assert per_process(["write"], pool) == pytest.approx(pool * 1.2)
     assert per_process(["read"], pool) == pytest.approx(4 * KiB * 1.2)
     assert per_process(["random"], pool) == pytest.approx((pool + 4 * KiB) * 1.2)
-    assert per_process(["read"], pool, read_recreates=True) == pytest.approx((pool + 4 * KiB) * 1.2)
+    # a layout pass and the read after it are two passes, each with its own workers
+    assert per_process(["read", "layout"], pool) == pytest.approx(pool * 1.2)
 
 
 class InlineProcess:
@@ -572,7 +573,7 @@ def test_simultaneous_tuning_lays_out_with_the_block_size(iotest_mod, work_dir, 
         seen.append(args[-2])
         raise Stop
 
-    monkeypatch.setattr(iotest_mod, "run_simultaneous_layout", spy)
+    monkeypatch.setattr(iotest_mod, "run_layout", spy)
     options = iotest_mod.RunOptions(file_size=8192, file_count=1, process_count=2, directories=str(work_dir),
         modes=["simultaneous"], no_report=True, benchmark_time=1, block_size=1024)
     with pytest.raises(Stop):

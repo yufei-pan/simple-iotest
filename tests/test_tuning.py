@@ -258,7 +258,7 @@ def _simul_result(process_count, write_count, limit=None):
 def _stub_simul(iotest_mod, monkeypatch, measure, process_count=None):
     """Stub simultaneous tuning I/O; `measure` is the fake bandwidth function, `process_count` the most processes an
     attempt can run with (no limit by default)."""
-    monkeypatch.setattr(iotest_mod, "run_simultaneous_layout", lambda *a, **k: None)
+    monkeypatch.setattr(iotest_mod, "run_layout", lambda *a, **k: None)
     monkeypatch.setattr(
         iotest_mod,
         "_run_tuning_main",

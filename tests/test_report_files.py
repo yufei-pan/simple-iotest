@@ -63,7 +63,8 @@ def test_an_undecodable_directory_gets_its_result_files(run_main, rec_tl, tmp_pa
 
 
 def undecodable_dir_with_a_failing_read(tmp_path):
-    # the read must recreate temp_1.bin, which a directory blocks: its error text carries the raw path
+    # a directory blocks temp_1.bin: a comprehensive pass fails its write and its read, whose error text carries the
+    # raw path
     d = tmp_path / ("data" + UNDECODABLE)
     (d / "0000" / "temp_1.bin").mkdir(parents=True)
     return d
@@ -80,19 +81,19 @@ def assert_result_files(d, failed_path):
         # valid UTF-8 throughout, the undecodable byte written as \udcff
         text = (d / name).read_bytes().decode("utf-8")
         if name.endswith(("_report.txt", "_ops.csv")):
-            assert "recreating missing " + escaped in text, name
+            assert escaped + ".moved is missing or not 1024 bytes" in text, name
     data = json.loads((d / "out.json").read_text())
-    assert data["failed_ops"] == 1
-    assert data["results"]["read"]["first_error"].startswith("recreating missing " + failed_path)
+    assert data["failed_ops"] == 2
+    assert data["results"]["read"]["first_error"] == failed_path + ".moved is missing or not 1024 bytes"
 
 
 @linux_only
 def test_error_texts_with_undecodable_paths_keep_every_result_file(run_main, rec_tl, iotest_mod, tmp_path):
     d = undecodable_dir_with_a_failing_read(tmp_path)
-    result = run_main(["read"], directory=str(d), tl=rec_tl, no_report=False, timeline=True,
+    result = run_main(["comprehensive"], directory=str(d), tl=rec_tl, no_report=False, timeline=True,
         json_path=str(d / "out.json"))
     assert result["report_errors"] == []
-    assert iotest_mod.total_failed_ops(result) == 1
+    assert iotest_mod.total_failed_ops(result) == 2
     assert_result_files(d, str(d / "0000" / "temp_1.bin"))
 
 
@@ -101,7 +102,7 @@ def test_error_texts_with_undecodable_paths_keep_every_result_file(run_main, rec
 def test_cli_in_an_undecodable_directory_exits_1_for_the_failed_op_only(tmp_path):
     d = undecodable_dir_with_a_failing_read(tmp_path)
     proc = subprocess.run([sys.executable, str(MODULE), "-fs", "1k", "-fc", "1", "-pc", "1", "-d", str(d), "-nl",
-                           "-bt", "1", "-tl", "-j", str(d / "out.json"), "read"],
+                           "-bt", "1", "-tl", "-j", str(d / "out.json"), "comprehensive"],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
                           env=dict(os.environ, PYTHONUTF8="1"))
     out = os.fsdecode(proc.stdout)

@@ -255,7 +255,7 @@ def test_a_failed_timeline_hand_over_comes_before_the_results(iotest_mod, work_d
         if role is None:
             iotest_mod.worker(3, 1024, str(work_dir), results, "write", "0000", True, True, 0, timeline=FailingSink())
         else:
-            iotest_mod.layout_read_worker(3, 1024, str(work_dir), "t", "0000", True, True)
+            iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
             iotest_mod.worker(3, 1024, str(work_dir), results, role, "0000", True, True, 0, timeline=FailingSink(),
                 simultaneous_run_id="t")
     assert results == []

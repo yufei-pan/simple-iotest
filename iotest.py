@@ -247,7 +247,7 @@ class CrcTrailer:
 
 class FileContent:
 	# what a worker writes, reused for all its files: the whole file, or with -bs its chunk pool (content_size()).
-	# Made on first use (or by prepare), so read workers whose files all exist never hold it.
+	# Made on first use, or by prepare() before the start barrier; a read worker never holds it
 	def __init__(self, file_size, zeros, unique, stamp_id, block_size=None, verify=False):
 		self.file_size = file_size
 		self.zeros = zeros
@@ -386,25 +386,16 @@ def existing_size(path):
 		return 0
 	return st.st_size if stat.S_ISREG(st.st_mode) else 0
 
-def read_file(file_name, file_size, quiet=False, buffer=None, recreate=None, block_size=None, verify=False):
+def read_file(file_name, file_size, quiet=False, buffer=None, block_size=None, verify=False):
 	# workers pass one reused buffer; a fresh one costs a zero-fill per read (~150 ms/GiB)
 	b = buffer if buffer is not None else bytearray(block_size or file_size)
 	# check if file exists and size is correct: one stat, inside the timed pass
 	try:
 		if existing_size(file_name) != file_size:
-			if recreate is None:
-				# nothing to write it with: a failed read
-				error = f"{file_name} is missing or not {file_size} bytes"
-				worker_log(error, level='error', quiet=quiet)
-				return None, error
-			worker_log(f"File {file_name} does not exist or size is wrong, creating it...", level='error', quiet=quiet)
-			# workers pass recreate(file_name), which writes the file as they write theirs (stamped and sealed for
-			# --verify): read-only workers hold no content until a file actually has to be recreated
-			created = recreate(file_name)
-			if created[0] is None:
-				# report why the file is missing, not the read error that would follow
-				return None, f"recreating missing {file_name}: {created[1]}"
-
+			# the layout pass wrote every file that was not there, so this one went since, or its own write failed
+			error = f"{file_name} is missing or not {file_size} bytes"
+			worker_log(error, level='error', quiet=quiet)
+			return None, error
 		trailer = CrcTrailer(file_size) if verify else None
 		with open(file_name, "rb", buffering=0) as f:
 			disable_os_cache(f.fileno())
@@ -630,7 +621,7 @@ def wait_for_barrier(start_time):
 # the verbose per-op line's word for each op
 OP_VERBS = {'write': 'Wrote', 'read': 'Read', 'index': 'Indexed', 'create': 'Create', 'stat': 'Stat', 'unlink': 'Unlink'}
 
-def worker(file_count, file_size, directory, results, mode, counter, quiet, zeros, thread_start_time, unique=False, recreates=False, late_starts=None, progress_to_stderr=False, timeline=None, block_size=None, verify=False, simultaneous_run_id=None):
+def worker(file_count, file_size, directory, results, mode, counter, quiet, zeros, thread_start_time, unique=False, late_starts=None, progress_to_stderr=False, timeline=None, block_size=None, verify=False, simultaneous_run_id=None):
 	# every timed pass's worker; with simultaneous_run_id, a simultaneous pass's writer or reader (mode write or
 	# read) on its own files in that run's tree. The ops append to a list as they go; it becomes one compact
 	# record after the last. thread_start_time, the pass's start, comes on shared_clock(): from here on it is on this
@@ -642,25 +633,21 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 	local_timeline = OpTimeline(counter, thread_start_time) if timeline is not None else None
 	log = functools.partial(worker_color_log, int_to_color(os.getpid()), quiet=quiet)
 	log(f'Worker {counter} scheduled to start at {thread_start_time-time.perf_counter():.4f} later in {mode} mode.')
-	# read workers create content only if a file must be recreated; index never needs any
+	writes = mode in ('write', 'random', 'comprehensive')
 	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify)
-	if mode in ('write', 'random', 'comprehensive') or (recreates and mode == 'read'):
+	if writes:
 		# make it now, before the start barrier, not in the timed window
 		content.prepare()
 	read_buffer = bytearray(block_size or file_size) if mode in ('read', 'random', 'comprehensive') else None
 	is_meta = mode.startswith('meta_')
-	if simultaneous_run_id is not None:
-		work_dir = simultaneous_worker_dir(directory, simultaneous_run_id, counter)
-		file_path = functools.partial(simultaneous_file_path, work_dir, mode)
-	elif is_meta:
+	if is_meta:
 		work_dir = meta_dir_path(directory, counter)
 		file_path = functools.partial(meta_file_path, directory, counter)
 		if mode == 'meta_create':
 			os.makedirs(work_dir, exist_ok=True)
 			remove_meta_leftovers(work_dir)
 	else:
-		work_dir = os.path.join(directory, str(counter))
-		file_path = functools.partial(worker_file_path, directory, counter)
+		work_dir, file_path = data_paths(directory, counter, mode, simultaneous_run_id)
 	if time.perf_counter() > thread_start_time:
 		worker_log(f'Worker {counter} started late, expected start time {thread_start_time}, actual start time {time.perf_counter()}', level='error', quiet=quiet)
 		if late_starts is not None:
@@ -674,8 +661,6 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 
 	def log_op(file_index, file_name, text):
 		log(f"[Process {pid}]\tFile {str(file_index).zfill(width)}/{file_count}:\t{file_name}\t{text}")
-	# a write, or a read that may recreate its file, writes the file's content; index and meta passes never do
-	writes = mode in ('write', 'read', 'random', 'comprehensive')
 	# simultaneous workers print no progress digits
 	progress = quiet and simultaneous_run_id is None
 	phase = mode[len('meta_'):] if is_meta else None
@@ -714,7 +699,7 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 				worker_log(f"{LEVEL_COLORS['critical']}File {file_name} size is wrong, expected {file_size}, got {size}{COLOR_END}", level='error', quiet=quiet)
 			resultList.append(op_time(stat_result))
 			attempt = time.perf_counter() if local_timeline is not None else None
-			op_result = read_file(moved_name, file_size, quiet, buffer=read_buffer, recreate=write_file, block_size=block_size, verify=verify)
+			op_result = read_file(moved_name, file_size, quiet, buffer=read_buffer, block_size=block_size, verify=verify)
 			if local_timeline is not None:
 				local_timeline.add('read', file_index, attempt, op_result)
 			resultList.append(op_time(op_result))
@@ -731,7 +716,7 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 			op_result = write_file(file_name)
 		elif mode in ('read', 'random'):
 			op = 'read'
-			op_result = read_file(file_name, file_size, quiet, buffer=read_buffer, recreate=write_file, block_size=block_size, verify=verify)
+			op_result = read_file(file_name, file_size, quiet, buffer=read_buffer, block_size=block_size, verify=verify)
 		elif mode == 'index':
 			# This will test the indexing performance of the filesystem
 			op = 'index'
@@ -809,7 +794,7 @@ def space_needed(modes, file_size, file_count, process_count, directories,
 	cow_extra = {d: 0 for d in directories}
 	rewrites = 'write' in modes or 'random' in modes
 	if rewrites or 'read' in modes:
-		# these files stay; read only recreates a missing or wrong-size file, at full size
+		# these files stay; before a read pass only the missing and wrong-size ones are written
 		cow = {d: (find_mount(os.path.realpath(d), mountinfo_lines) or ('',))[0] in COPY_ON_WRITE_FILESYSTEMS
 			for d in directories}
 		if scan is None:
@@ -955,14 +940,26 @@ def simultaneous_file_path(worker_dir, role, index, file_count):
 	# a simultaneous writer's files are write_<i>.bin, the layout's and the readers' read_<i>.bin
 	return os.path.join(worker_dir, f"{role}_{str(index + 1).zfill(len(str(file_count)))}.bin")
 
-def layout_read_worker(file_count, file_size, base_directory, run_id, counter, quiet, zeros, unique=False, block_size=None, verify=False, errors=None):
+def data_paths(directory, counter, role, simultaneous_run_id=None):
+	# a worker's directory, and file_path(index, file_count) of its data files: a plain worker's, or with
+	# simultaneous_run_id those of its role in that run's tree
+	if simultaneous_run_id is None:
+		return os.path.join(directory, str(counter)), functools.partial(worker_file_path, directory, counter)
+	work_dir = simultaneous_worker_dir(directory, simultaneous_run_id, counter)
+	return work_dir, functools.partial(simultaneous_file_path, work_dir, role)
+
+def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zeros, unique=False, block_size=None, verify=False, errors=None):
+	# writes the files the next pass reads that are missing or of another size, before its clock starts, and leaves
+	# the others as they are: a plain worker's, or with run_id a simultaneous run's read files
 	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify)
-	worker_dir = simultaneous_worker_dir(base_directory, run_id, counter)
-	os.makedirs(worker_dir, exist_ok=True)
+	work_dir, file_path = data_paths(directory, counter, 'read', run_id)
+	os.makedirs(work_dir, exist_ok=True)
 	failures = []
 	for i in range(file_count):
-		op_result = content.write(simultaneous_file_path(worker_dir, 'read', i, file_count), i, quiet=quiet)
-		# a read file that was not laid out would be recreated inside the timed pass, so report it
+		file_name = file_path(i, file_count)
+		if existing_size(file_name) == file_size:
+			continue
+		op_result = content.write(file_name, i, quiet=quiet)
 		if op_result[0] is None:
 			failures.append(str(op_result[1]))
 	# handed over once, after the last file, like the plain workers' results: the parent counts every file of a
@@ -975,22 +972,24 @@ def cleanup_simultaneous_tree(directories, run_id):
 	for base in directories:
 		shutil.rmtree(os.path.join(base, f".iotest_simul_{run_id}"), ignore_errors=True)
 
-def run_simultaneous_layout(file_count, file_size, directories, run_id, layout_worker_count,
+def run_layout(file_count, file_size, directories, run_id, workers,
 		quiet, zeros, tl, unique=False, block_size=None, verify=False, manager=None):
-	# returns an error text per read file the layout could not write. The workers hand them over in a list held
-	# by manager: run_iotest()'s, or for the tuner, which lays out outside run_iotest(), one made here
+	# writes what the next pass reads and does not find, untimed (layout_worker()), for these workers (their
+	# numbers): the plain workers' files, or a simultaneous run's with its run_id. Returns an error text per file
+	# that could not be written. The layout workers hand them over in a list held by manager: run_iotest()'s, or for
+	# the tuner, which lays out outside run_iotest(), one made here
 	if manager is None:
 		with Manager() as manager:
-			return run_simultaneous_layout(file_count, file_size, directories, run_id, layout_worker_count,
+			return run_layout(file_count, file_size, directories, run_id, workers,
 				quiet, zeros, tl, unique, block_size, verify, manager)
-	tl.teeprint(f"Simultaneous mode: layout pass writing read files ({layout_worker_count} workers)...")
+	tl.teeprint(f"Layout pass, not timed: writing the files to read that are missing or of another size ({len(workers)} workers)...")
 	layout_start = time.perf_counter()
 	layout_processes = []
 	layout_errors = manager.list()
-	for counter in range(layout_worker_count):
+	for counter in workers:
 		assigned_directory = directories[counter % len(directories)]
 		counter_str = worker_counter_name(counter)
-		p = Process(target=layout_read_worker, args=(file_count, file_size, assigned_directory, run_id, counter_str, quiet, zeros, unique, block_size, verify, layout_errors))
+		p = Process(target=layout_worker, args=(file_count, file_size, assigned_directory, run_id, counter_str, quiet, zeros, unique, block_size, verify, layout_errors))
 		layout_processes.append(p)
 	start_processes(layout_processes)
 	for p in layout_processes:
@@ -1067,7 +1066,7 @@ def addToDicWithoutOverwrite(dic,key,value):
 def add_key(keys, key, samples, process_count, total_time=None, late=(), estimated=False, planned_ops=None):
 	# one result key of a pass, as one record: its op times and failed ops (a failed op carries its error text
 	# instead of a duration, see op_time), the pass's wall time, the workers that ran it and how late they started.
-	# planned_ops: the read files of a failed simultaneous layout pass. A repeated key is renamed (write_1,
+	# planned_ops: the files of a failed layout pass. A repeated key is renamed (write_1,
 	# write_2, ...) with all its figures; returns the record
 	times, failed = [], []
 	for sample in samples:
@@ -1231,46 +1230,17 @@ def send_short_reports(message_end_point_address, short_reports, tl):
 			tl.teeerror(f"Failed to send short report to {host}: {e}{skipped_note}")
 			return
 
-def files_left_before(modes, index):
-	# what the passes before modes[index] leave of the plain workers' temp files: True after a write, random or
-	# read pass (each writes every file it does not find), False after a comprehensive pass (it renames and
-	# deletes every file), None when no pass touched them, so they are as the run found them
-	for mode in reversed(modes[:index]):
-		if mode in ('write', 'random', 'read'):
-			return True
-		if mode == 'comprehensive':
-			return False
-	return None
-
-def read_pass_recreates(modes, scan, process_count):
-	# {index in modes of each read pass: per worker, whether it has files to recreate in that pass}. A worker
-	# that does makes its file content before the start barrier, and the memory estimate counts it
-	passes = {}
-	for index, mode in enumerate(modes):
-		if mode == 'read':
-			left = files_left_before(modes, index)
-			if left is None:
-				passes[index] = [wrong > 0 for _, wrong in scan[:process_count]]
-			else:
-				passes[index] = [not left] * process_count
-	return passes
-
 # data buffers a worker holds in a pass of each mode, as (file content, read buffers): its file content (writers,
 # and the generation benchmark's processes), its read buffer (readers), or both. A simultaneous worker writes or
-# reads, and counts as a writer: file content is never smaller than a read buffer. Index and meta passes move no data
+# reads, and counts as a writer: file content is never smaller than a read buffer. Index and meta passes move no
+# data. layout is the pass that writes what a read pass would not find
 BUFFER_COPIES = {'write': (1, 0), 'read': (0, 1), 'random': (1, 1), 'comprehensive': (1, 1), 'simultaneous': (1, 0),
-	'benchmark': (1, 0), 'index': (0, 0), 'meta': (0, 0)}
+	'benchmark': (1, 0), 'index': (0, 0), 'meta': (0, 0), 'layout': (1, 0)}
 
-def buffer_memory(modes, buffer_size, read_size, read_recreates=False):
+def buffer_memory(modes, buffer_size, read_size):
 	# the most a worker's data buffers take at once, in any of its passes, with file content of buffer_size and
-	# read buffers of read_size (with sizes of 1, how many it holds): a read worker that recreates files also
-	# holds their content
-	def held(mode):
-		contents, reads = BUFFER_COPIES.get(mode, (0, 0))
-		if mode == 'read' and read_recreates:
-			contents += 1
-		return contents * buffer_size + reads * read_size
-	return max((held(mode) for mode in modes), default=0)
+	# read buffers of read_size (with sizes of 1, how many it holds)
+	return max((contents * buffer_size + reads * read_size for contents, reads in map(BUFFER_COPIES.get, modes)), default=0)
 
 # ops each process performs per file in each mode (meta is three passes of one op)
 OPS_PER_FILE = {'write': 1, 'read': 1, 'random': 1, 'index': 1, 'comprehensive': 4, 'meta': 3, 'simultaneous': 1}
@@ -1294,31 +1264,17 @@ RESULT_BYTES_PER_OP = {'write': 110, 'read': 110, 'index': 110, 'simultaneous': 
 TIMELINE_BYTES_PER_OP = {'write': 110, 'read': 110, 'index': 110, 'simultaneous': 100, 'comprehensive': 110,
 	'random': 110, 'meta': 70}
 
-def memory_per_process(modes, buffer_size, file_count, read_recreates=False, timeline=False, read_size=None):
+def memory_per_process(modes, buffer_size, file_count, timeline=False, read_size=None):
 	# a worker's data buffers (file content of buffer_size, read buffers of read_size, by default the same), plus
 	# what the parent and the manager keep for every op it performs over the run
 	op_bytes = sum(OPS_PER_FILE.get(mode, 0) * (RESULT_BYTES_PER_OP.get(mode, 0)
 		+ (TIMELINE_BYTES_PER_OP.get(mode, 0) if timeline else 0)) for mode in modes)
 	read_size = buffer_size if read_size is None else read_size
-	return buffer_memory(modes, buffer_size, read_size, read_recreates) * 1.2 + file_count * op_bytes
-
-def workers_memory(modes, buffer_size, file_count, recreates, timeline=False, read_size=None):
-	# memory_per_process() of each worker, in counter order, by whether it recreates files in a read pass
-	figures = [memory_per_process(modes, buffer_size, file_count, flag, timeline, read_size) for flag in (False, True)]
-	return [figures[1 if flag else 0] for flag in recreates]
+	return buffer_memory(modes, buffer_size, read_size) * 1.2 + file_count * op_bytes
 
 # seconds the run waits after warning that it may push the system into swap, to read the warning and press Ctrl+C:
 # what the warning has said since it came in (2025-02), and the README too (the sleep was 16 s until 3.72.0)
 MEMORY_WARNING_PAUSE = 15
-
-def fitting_process_count(worker_memory, available, fewest=1):
-	# how many of the first workers fit in the available memory together, at least fewest
-	total = 0
-	for count, memory in enumerate(worker_memory):
-		total += memory
-		if total > available:
-			return max(count, fewest)
-	return len(worker_memory)
 
 def read_meminfo():
 	# (MemAvailable, SwapFree) in bytes, -1 when unknown
@@ -1482,7 +1438,7 @@ def summarize_key(times, failed, effective_pc, total_time, file_size, has_bytes)
 	return stats
 
 def format_key_report(mode, stats, late, estimated, zeros, dedup_notes, planned_ops=None):
-	# planned_ops: the read files of a failed simultaneous layout pass, whose writes are not timed
+	# planned_ops: the files of a failed layout pass, whose writes are not timed
 	report = ["*"*80, f"Report for {mode} mode:"]
 	# the content warnings are about timed results, which a layout section has none of
 	if planned_ops is None:
@@ -1499,7 +1455,7 @@ def format_key_report(mode, stats, late, estimated, zeros, dedup_notes, planned_
 		if planned_ops is None:
 			report.append(f"No successful {mode} ops, skipping timing statistics.")
 		else:
-			report.append("Layout writes are not timed, and the timed simultaneous pass did not run.")
+			report.append("Layout writes are not timed, and the timed pass that reads these files did not run.")
 		report.append("-"*80)
 		return report
 	if stats['total_bytes'] is not None:
@@ -1549,7 +1505,7 @@ def build_json_summary(options, started, key_stats, keys, report_errors, start_l
 			'block_size': None if options.block_size is None else int(options.block_size),
 			'verify': options.verify, 'timeline': options.timeline},
 		# how long the synchronized first pass started after --start_at; null without it, and when no pass ran to
-		# start then (a failed simultaneous layout skips its pass, a benchmark-only run has none), not "on time"
+		# start then (a failed layout skips its pass, a benchmark-only run has none), not "on time"
 		'start_late_s': start_late[0] if start_late else None,
 		'results': results,
 		'failed_ops': sum(stats['failed'] for stats in key_stats.values()),
@@ -1647,13 +1603,14 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 	start_late = []
 	scan = None
 	if any(mode in ('write', 'random', 'read') for mode in modes):
-		# one os.stat per temp file, for the free-space check and for which read workers recreate files
+		# one os.stat per temp file, for the free-space check and for what has to be laid out before a pass reads it
 		scan = scan_worker_files(directories, process_count, file_count, file_size)
-	recreate_passes = read_pass_recreates(modes, scan, process_count)
-	# per worker: whether it recreates files in some read pass, and so holds a second buffer
-	recreating = [any(flags[counter] for flags in recreate_passes.values()) for counter in range(process_count)]
-	worker_memory = workers_memory(modes, buffer_size, file_count, recreating, options.timeline, read_size)
-	estimatedTotalMemory = sum(worker_memory)
+	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
+	missing = [counter for counter, (_, wrong) in enumerate(scan or []) if wrong]
+	# a layout pass counts too: with -bs its workers hold more than the readers after it
+	process_memory = memory_per_process(modes + ['layout'] if missing else modes, buffer_size, file_count,
+		options.timeline, read_size)
+	estimatedTotalMemory = process_memory * process_count
 	if modes == ['benchmark']:
 		file_count = 0
 	phyFreeMemory, swapMemory = read_meminfo()
@@ -1663,9 +1620,9 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 		tl.teeerror(f"Physical available memory: {format_bytes(phyFreeMemory)}B")
 		tl.teeerror(f"Swap available memory: {format_bytes(swapMemory)}B")
 		tl.teeerror(f"Estimated total memory usage: {format_bytes(estimatedTotalMemory)}B")
-		# the first workers that fit: a smaller count runs the same first workers, on the same files.
-		# Simultaneous mode keeps a writer and a reader
-		fitting_count = fitting_process_count(worker_memory, phyFreeMemory + swapMemory, 2 if 'simultaneous' in modes else 1)
+		# as many as fit: a smaller count runs the same first workers, on the same files. Simultaneous mode keeps a
+		# writer and a reader
+		fitting_count = max(int((phyFreeMemory + swapMemory) // process_memory), 2 if 'simultaneous' in modes else 1)
 		# the fewest a mode can run with may be the count it already has
 		if fitting_count < process_count:
 			process_count = fitting_count
@@ -1674,7 +1631,8 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 		# the memory check may have cut process_count below the requested split
 		tl.teelog(f"Reducing simultaneous writers from {simultaneous_write_count} to {process_count - 1} to keep a reader", level='warning')
 		simultaneous_write_count = process_count - 1
-	estimatedTotalMemory = sum(worker_memory[:process_count])
+	estimatedTotalMemory = process_memory * process_count
+	missing = [counter for counter in missing if counter < process_count]
 	# the disk check needs the final process_count, but runs before the memory pause
 	needed, cow_extra = space_needed(modes, file_size, file_count, process_count, directories,
 		simultaneous_write_count=simultaneous_write_count, layout_worker_count=simultaneous_layout_workers,
@@ -1715,7 +1673,7 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 		if is_simultaneous and gen_benchmark_workers == 0:
 			genTimeCalc = 0
 			tl.teeprint("Skipping file generation benchmark (no write workers in simultaneous mode)")
-		elif all(mode in ('read', 'index', 'meta') for mode in modes) and not any(recreating[:process_count]):
+		elif all(mode in ('read', 'index', 'meta') for mode in modes):
 			# it estimates how long workers take to generate data before the start barrier
 			genTimeCalc = 0
 			if 'meta' in modes:
@@ -1758,17 +1716,30 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 		if benchmarked or alloc_workers:
 			tl.teeprint(f"Process start delay:   \t{processStartDelay:.4f} s")
 		sync_start_at = options.start_at
-		# a meta run is three passes with their own barriers; a read pass carries which workers recreate files
+		# a meta run is three passes with their own barriers
 		pass_modes = []
-		for index, mode in enumerate(modes):
-			if mode == 'meta':
-				pass_modes.extend(('meta_' + phase, None) for phase in META_PHASES)
-			else:
-				pass_modes.append((mode, recreate_passes.get(index)))
-		for mode, pass_recreates in pass_modes:
+		for mode in modes:
+			pass_modes.extend(['meta_' + phase for phase in META_PHASES] if mode == 'meta' else [mode])
+		def lay_out(run_id, workers):
+			# before a pass that reads: False, with the failures under a key of their own (layout_1, layout_2, ... when
+			# several fail), when a file it reads could not be written. The report, the JSON and the report files show
+			# them, the run exits 1, and the pass is skipped. The layout's writes are not timed: it has no times
+			failures = run_layout(file_count, file_size, directories, run_id, workers, quiet, zeros, tl, unique,
+				block_size, verify, manager)
+			if failures:
+				add_key(keys, 'layout', failures, len(workers), planned_ops=file_count * len(workers))
+			return not failures
+		for mode in pass_modes:
 			if mode == 'benchmark':
 				continue
 			pass_index += 1
+			if mode in ('read', 'random') and missing and not lay_out(None, missing):
+				continue
+			if mode in ('write', 'read', 'random'):
+				missing = []
+			elif mode == 'comprehensive':
+				# it renames and deletes every file
+				missing = list(range(process_count))
 			if mode == 'simultaneous':
 				if simultaneous_write_count is not None:
 					write_count = simultaneous_write_count
@@ -1781,17 +1752,9 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 				run_id = simultaneous_run_id or tl.currentDateTime
 				layout_worker_count = simultaneous_layout_workers if simultaneous_layout_workers is not None else process_count
 				try:
-					if not simultaneous_skip_layout:
-						layout_failures = run_simultaneous_layout(file_count, file_size, directories, run_id, layout_worker_count,
-							quiet, zeros, tl, unique, block_size, verify, manager)
-						if layout_failures:
-							# a key of their own (layout_1, layout_2, ... when several passes fail), so the report,
-							# the JSON and the report files show them and the run exits 1. The layout's writes are
-							# not timed: it has failures and no times
-							add_key(keys, 'layout', layout_failures, layout_worker_count,
-								planned_ops=file_count * layout_worker_count)
-							# the finally below still cleans the tree up
-							continue
+					if not simultaneous_skip_layout and not lay_out(run_id, range(layout_worker_count)):
+						# the finally below still cleans the tree up
+						continue
 					write_results = manager.list()
 					read_results = manager.list()
 					write_late = manager.list()
@@ -1807,7 +1770,7 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 						# the first workers of the role: tuning attempts at smaller counts overwrite the same writer
 						# files and read the layout's files, which the tuner lays out for its largest process count
 						return [Process(target=worker, args=(file_count, file_size, directories[counter % len(directories)],
-							role_results, role, worker_counter_name(counter), quiet, zeros, thread_start_time, unique, False,
+							role_results, role, worker_counter_name(counter), quiet, zeros, thread_start_time, unique,
 							role_late, False, pass_timeline, block_size, verify, run_id)) for counter in range(count)]
 					write_processes = role_workers('write', write_count, write_results, write_late)
 					read_processes = role_workers('read', read_count, read_results, read_late)
@@ -1839,9 +1802,8 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 				thread_start_time = shared_clock() + processStartDelay
 			for counter in range(process_count):
 				assigned_directory = directories[counter % len(directories)]
-				recreates = pass_recreates is not None and pass_recreates[counter]
 				counter = worker_counter_name(counter)
-				p = Process(target=worker, args=(file_count, file_size, assigned_directory, results, mode, counter, quiet, zeros, thread_start_time, unique, recreates, late, json_to_stdout, pass_timeline, block_size, verify))
+				p = Process(target=worker, args=(file_count, file_size, assigned_directory, results, mode, counter, quiet, zeros, thread_start_time, unique, late, json_to_stdout, pass_timeline, block_size, verify))
 				processes.append(p)
 			start_processes(processes)
 			for p in processes:
@@ -2166,7 +2128,7 @@ def tune_simultaneous(options, tl, write_target, read_target):
 	if not check_free_space(needed, tl):
 		sys.exit(1)
 	try:
-		layout_failures = run_simultaneous_layout(options.file_count, options.file_size, directories, run_id, layout_workers,
+		layout_failures = run_layout(options.file_count, options.file_size, directories, run_id, range(layout_workers),
 			options.quiet, options.zeros, tl, options.unique, effective_block_size(options.block_size, options.file_size),
 			options.verify)
 		if layout_failures:
@@ -2298,8 +2260,7 @@ def tune_for_targets(options, tl, write_target, read_target):
 			options.process_count, options.directories)
 		if not check_free_space(needed, tl, cow_extra=cow_extra):
 			sys.exit(1)
-	# clean up once at the end, not in each run: deleting files between attempts would
-	# make the next read attempt recreate them inside its timed pass
+	# clean up once at the end, not in each run: a read attempt would have to lay its files out again
 	largest_worker_run = 0
 	try:
 		_tune_for_targets(options.replace(cleanup=False), tl, write_target, read_target)
