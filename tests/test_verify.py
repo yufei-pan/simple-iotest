@@ -1,6 +1,7 @@
 import json
 import os
 import struct
+import types
 import zlib
 from pathlib import Path
 
@@ -64,15 +65,81 @@ def test_the_trailer_is_the_crc_of_the_bytes_before_it(iotest_mod, tmp_path, blo
 
 
 @pytest.mark.parametrize("block_size", [None, 300])
-@pytest.mark.parametrize("modes", [["write", "read"], ["read"], ["random"], ["comprehensive"]])
+@pytest.mark.parametrize("modes", [["write", "read"], ["random"], ["random", "read"], ["comprehensive"], ["comprehensive", "read"]])
 def test_every_mode_writes_and_checks_the_trailer(run_main, iotest_mod, work_dir, modes, block_size):
-    # ["read"] in an empty directory lays its files out first
     result = run_main(modes, process_count=2, file_count=2, file_size=1024, zeros=False, verify=True,
         block_size=block_size)
     assert iotest_mod.total_failed_ops(result) == 0
     for path in work_dir.glob("*/*.bin"):
         data = path.read_bytes()
         assert len(data) == 1024 and stored_crc(data) == computed_crc(data), path
+
+
+def damage(work_dir):
+    # of the 6 files of 2 workers: one cut short, one emptied, one gone; returns those that are left, as they are
+    os.truncate(str(work_dir / "0000" / "temp_1.bin"), 500)
+    os.truncate(str(work_dir / "0000" / "temp_2.bin"), 0)
+    (work_dir / "0001" / "temp_3.bin").unlink()
+    return {p: p.read_bytes() for p in work_dir.glob("*/*.bin")}
+
+
+def test_a_verified_read_reports_files_that_are_gone_or_cut_short(run_main, iotest_mod, work_dir):
+    run_main(["write"], process_count=2, file_count=3, verify=True)
+    left = damage(work_dir)
+    assert len(left) == 5
+    # a second read pass finds them as they were: nothing is written in their place
+    result = run_main(["read", "read"], process_count=2, file_count=3, verify=True)
+    for key in ("read_1", "read_2"):
+        assert sorted(result["failedOps"][key]) == [f"{work_dir / name} is missing or not 1024 bytes" for name in (
+            Path("0000", "temp_1.bin"), Path("0000", "temp_2.bin"), Path("0001", "temp_3.bin"))]
+        assert len(result["outResults"][key]) == 3
+    assert {p: p.read_bytes() for p in work_dir.glob("*/*.bin")} == left
+
+
+def test_a_verified_read_of_a_damaged_file_needs_no_free_space(run_main, iotest_mod, work_dir, monkeypatch):
+    run_main(["write"], verify=True)
+    (work_dir / "0000" / "temp_1.bin").unlink()
+    monkeypatch.setattr(iotest_mod.shutil, "disk_usage", lambda path: types.SimpleNamespace(total=0, used=0, free=0))
+    result = run_main(["read"], verify=True)
+    assert len(result["failedOps"]["read"]) == 1
+
+
+def test_a_read_without_verify_still_writes_what_is_missing(run_main, iotest_mod, work_dir):
+    # the control: a benchmark of reads, whatever was there before
+    run_main(["write"], process_count=2, file_count=3)
+    damage(work_dir)
+    result = run_main(["read"], process_count=2, file_count=3)
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert [p.stat().st_size for p in work_dir.glob("*/*.bin")] == [1024] * 6
+
+
+@pytest.mark.patches_workers
+def test_a_verified_random_pass_reports_a_file_cut_short_and_writes_the_missing_ones(run_main, iotest_mod, work_dir, monkeypatch):
+    # files that are not there are normal for it; one that is there and shorter has lost something. It only reads here
+    monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: 0)
+    run_main(["write"], process_count=2, file_count=3, verify=True)
+    damage(work_dir)
+    result = run_main(["random"], process_count=2, file_count=3, verify=True)
+    assert sorted(result["failedOps"]["random_read"]) == [
+        f"{work_dir / '0000' / name} is missing or not 1024 bytes" for name in ("temp_1.bin", "temp_2.bin")]
+    assert len(result["outResults"]["random_read"]) == 4
+
+
+@pytest.mark.patches_workers
+def test_a_file_cut_short_between_its_write_and_its_read_fails_the_read(run_main, iotest_mod, work_dir, monkeypatch):
+    real = iotest_mod.move_file
+
+    def cutting_move(src, dst, quiet=False):
+        moved = real(src, dst, quiet=quiet)
+        if src.endswith("temp_2.bin"):
+            os.truncate(dst, 100)
+        return moved
+
+    monkeypatch.setattr(iotest_mod, "move_file", cutting_move)
+    result = run_main(["comprehensive"], file_count=3, verify=True)
+    assert len(result["outResults"]["read"]) == 2
+    (error,) = result["failedOps"]["read"]
+    assert error == f"{work_dir / '0000' / 'temp_2.bin'}.moved is missing or not 1024 bytes"
 
 
 @pytest.mark.parametrize("block_size", [None, 300])

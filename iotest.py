@@ -1124,15 +1124,16 @@ def data_paths(directory, counter, role, simultaneous_run_id=None):
 	return work_dir, functools.partial(simultaneous_file_path, work_dir, role)
 
 def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zeros, unique=False, block_size=None, verify=False, errors=None):
-	# writes the files the next pass reads that are missing or of another size, before its clock starts, and leaves
-	# the others as they are: a plain worker's, or with run_id a simultaneous run's read files
+	# writes the files the next pass reads that are missing or of another size, before its clock starts, and leaves the
+	# others as they are: a plain worker's, or with run_id a simultaneous run's read files. With --verify only missing
+	# ones: a file that is there and has lost some of itself is for the read to report
 	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify)
 	work_dir, file_path = data_paths(directory, counter, 'read', run_id)
 	failures = []
 	with WorkFolder(directory, work_dir, make=True) as folder:
 		for i in range(file_count):
 			file_name = file_path(i, file_count)
-			if existing_size(file_name) == file_size:
+			if existing_size(file_name) == file_size or (verify and os.path.lexists(file_name)):
 				continue
 			op_result = content.write(file_name, i, quiet=quiet, folder=folder)
 			if op_result[0] is None:
@@ -1830,6 +1831,10 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 	if any(mode in ('write', 'random', 'read') for mode in modes):
 		# one os.stat per temp file, for the free-space check and for what has to be laid out before a pass reads it
 		scan = scan_worker_files(directories, process_count, file_count, file_size)
+		if verify and next(mode for mode in modes if mode in ('write', 'read', 'random', 'comprehensive')) == 'read':
+			# --verify asks whether the files an earlier run wrote are still there and whole: the read pass that comes
+			# first reports one that is not, and nothing is written in its place
+			scan = [(existing, 0) for existing, _ in scan]
 	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
 	missing = [counter for counter, (_, wrong) in enumerate(scan or []) if wrong]
 	# a layout pass counts too: with -bs its workers hold more than the readers after it
