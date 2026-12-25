@@ -91,12 +91,10 @@ def test_modes_that_write_nothing_skip_dedup_detection(run_main, work_dir, rec_t
 FROM_MEMORY = "To measure the disks, read more than that memory holds (-ts)."
 
 
-def on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache):
+def on_zfs(iotest_mod, monkeypatch, work_dir):
     lines = [ROOT, mountinfo_line(os.path.realpath(work_dir), "zfs", "tank/data")]
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
     monkeypatch.setattr(iotest_mod, "zfs_dedup_property", lambda dataset: "off")
-    # raising=False: these tests also run against older releases, which do not ask
-    monkeypatch.setattr(iotest_mod, "zfs_drops_its_cache", lambda: drops_cache, raising=False)
 
 
 def report_section(rec_tl, key):
@@ -107,7 +105,7 @@ def report_section(rec_tl, key):
 @pytest.mark.parametrize("modes,read_key,other_key", [(["write", "read"], "read", "write"), (["simultaneous"], "read", "write"),
                                                       (["comprehensive"], "read", "stat")])
 def test_reads_on_zfs_say_that_they_can_come_from_memory(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, modes, read_key, other_key):
-    on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache=False)
+    on_zfs(iotest_mod, monkeypatch, work_dir)
     run_main(modes, process_count=2, tl=rec_tl)
     assert len([m for m in rec_tl.logged if FROM_MEMORY in m and "is on ZFS (tank/data)" in m]) == 1
     assert FROM_MEMORY in report_section(rec_tl, read_key)
@@ -116,7 +114,7 @@ def test_reads_on_zfs_say_that_they_can_come_from_memory(run_main, iotest_mod, w
 
 @pytest.mark.patches_workers
 def test_random_reads_on_zfs_say_it_too(run_main, iotest_mod, work_dir, rec_tl, monkeypatch):
-    on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache=False)
+    on_zfs(iotest_mod, monkeypatch, work_dir)
     flips = iter([1, 0])
     monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: next(flips))
     run_main(["random"], file_count=2, tl=rec_tl)
@@ -124,9 +122,9 @@ def test_random_reads_on_zfs_say_it_too(run_main, iotest_mod, work_dir, rec_tl, 
     assert FROM_MEMORY not in report_section(rec_tl, "random_write")
 
 
-@pytest.mark.parametrize("modes,drops_cache", [(["write", "read"], True), (["write"], False), (["index", "meta"], False)])
-def test_no_such_note_where_the_cache_is_dropped_or_nothing_is_read(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, modes, drops_cache):
-    on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache)
+@pytest.mark.parametrize("modes", [["write"], ["index", "meta"]])
+def test_no_such_note_where_nothing_is_read(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, modes):
+    on_zfs(iotest_mod, monkeypatch, work_dir)
     run_main(modes, tl=rec_tl)
     assert not any(FROM_MEMORY in m for m in rec_tl.messages)
 
@@ -139,16 +137,3 @@ def test_reads_that_a_server_or_a_fuse_program_can_answer_from_memory_say_so(iot
     lines = [ROOT, mountinfo_line("/mnt/nas", fstype, "pool")]
     warning = iotest_mod.cache_warning("/mnt/nas/run1", lines)
     assert warning == (None if reason is None else f"Warning! /mnt/nas/run1 is on {fstype} (pool), {reason}. {FROM_MEMORY}")
-
-
-@pytest.mark.parametrize("version,drops", [("2.4.0-1", True), ("2.4.4-pve1", True), ("3.0.1", True), ("2.10.0", True), ("2.3.9-1", False),
-                                           ("2.2.99", False), ("0.8.6-1", False), ("", False), (None, False)])
-def test_zfs_drops_its_cache_from_2_4(iotest_mod, monkeypatch, tmp_path, version, drops):
-    path = tmp_path / "version"
-    if version is not None:
-        path.write_text(version + "\n")
-    real_open = open
-    asked = []
-    monkeypatch.setattr(iotest_mod, "open", lambda name, *a, **k: asked.append(name) or real_open(str(path), *a, **k), raising=False)
-    assert iotest_mod.zfs_drops_its_cache() is drops
-    assert asked == ["/sys/module/zfs/version"]

@@ -97,11 +97,23 @@ except Exception:
 				pass
 
 # ------------------------------
-# Stopping: every process of a run ends with it, and what has to be cleaned up is cleaned up on the way out.
+# Stopping: only the main process acts on Ctrl+C, SIGTERM and SIGHUP. It ends the other processes of its run and then
+# cleans up after them, whatever they were at, so none of them needs an orderly end.
+STOP_SIGNALS = [getattr(signal, name) for name in ('SIGINT', 'SIGTERM', 'SIGHUP') if hasattr(signal, name)]
+
+def handle_stop_signals(handler):
+	for stop_signal in STOP_SIGNALS:
+		# one that is ignored stays ignored (nohup)
+		if signal.getsignal(stop_signal) != signal.SIG_IGN:
+			signal.signal(stop_signal, handler)
+
 def end_with_parent():
-	# in a process of the run: ends it as soon as the one that started it is gone, whatever ended that one (SIGKILL and
-	# the OOM killer too), in a thread that sleeps until then. Python 3.6 and 3.7 cannot tell: there a worker goes on to
-	# the end of its pass, and the manager stays
+	# in each process that the main one starts. A signal to the whole group ends it at once, but for Ctrl+C, which is left to
+	# the main process. And it ends as soon as that one is gone, whatever ended it (SIGKILL and the OOM killer too), in a
+	# thread that sleeps until then. Python 3.6 and 3.7 cannot tell: there a worker goes on to the end of its pass, and the
+	# manager stays
+	signal.signal(signal.SIGINT, signal.SIG_IGN)
+	handle_stop_signals(signal.SIG_DFL)
 	parent = multiprocessing.parent_process() if sys.version_info >= (3, 8) else None
 	if parent is None:
 		return
@@ -115,11 +127,9 @@ def end_with_parent():
 		pass
 
 class Process(multiprocessing.Process):
-	# a worker. Ctrl+C reaches it too, but the run ends its workers itself (run_processes())
+	# a worker
 	def run(self):
-		signal.signal(signal.SIGINT, signal.SIG_IGN)
 		end_with_parent()
-		check_stopped()
 		super().run()
 
 # how many workers may wait for the manager to answer them, what Python has from 3.11. Before, it was 16: macOS refuses the
@@ -135,42 +145,58 @@ def prepare_manager():
 		listeners['pickle'] = (lambda address, backlog: listener(address=address, backlog=MANAGER_BACKLOG), client)
 
 def Manager():
+	# Python's temporary folder, which the manager's socket goes into: made here, it is this process that removes it, however
+	# the manager ends
+	multiprocessing.util.get_temp_dir()
 	manager = SyncManager()
-	manager.start(prepare_manager)
+	start_process(manager.start, prepare_manager)
 	return manager
 
 def end_processes(processes):
+	# by SIGKILL, which no process can miss: Python drops a SIGTERM that a process gets right after it was forked
 	live = [p for p in processes if p.is_alive()]
 	for p in live:
-		p.terminate()
+		if hasattr(p, 'kill'):
+			p.kill()
+		else:
+			# Python 3.6
+			os.kill(p.pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
 	for p in live:
 		p.join()
 
-STOP_SIGNALS = [getattr(signal, name) for name in ('SIGTERM', 'SIGHUP') if hasattr(signal, name)]
-
 # the signal that has stopped the run, once one has
 stopped_by = None
+# while a process is started, a stop waits
+starting = False
 
 def stop_run(signum, frame):
-	# SystemExit, as Ctrl+C is KeyboardInterrupt, so every clean-up on the way out runs. Once: timeout(1) signals the
-	# process and then its group, and the second signal would cut the clean-up short
+	# raises where the main process is, so every clean-up on the way out runs. Once: timeout(1) signals the process and then
+	# its group, and the second signal would cut the clean-up short. Another Ctrl+C does cut it short
 	global stopped_by
-	stopped_by = signum
-	for stop_signal in STOP_SIGNALS:
-		signal.signal(stop_signal, signal.SIG_IGN)
-	sys.exit(128 + signum)
+	first = stopped_by is None
+	if first or signum == signal.SIGINT:
+		stopped_by = signum
+		if not (first and starting):
+			check_stopped()
 
 def check_stopped():
-	# once a pass's processes are started, and in each of them: Python drops what a signal raises while a process is
-	# forked (in the hooks of os.register_at_fork(), and logging has some), and the run would go on
+	if stopped_by == signal.SIGINT:
+		# without what it interrupted: a start that the signal broke is no error of its own
+		raise KeyboardInterrupt from None
 	if stopped_by is not None:
 		sys.exit(128 + stopped_by)
 
-def handle_stop_signals():
-	for stop_signal in STOP_SIGNALS:
-		# one that is ignored stays ignored (nohup)
-		if signal.getsignal(stop_signal) == signal.SIG_DFL:
-			signal.signal(stop_signal, stop_run)
+def start_process(start, *args):
+	# a stop raised in the middle would be lost (Python drops it in the hooks that run around a fork), or the new process
+	# would be, before anything here knows it and can end it. So it waits until the start is done, or has failed: the signal
+	# may have ended the new process too
+	global starting
+	starting = True
+	try:
+		start(*args)
+	finally:
+		starting = False
+		check_stopped()
 
 def to_the_end(clean_up, *args):
 	# a stop (a signal, Ctrl+C) that comes while files are deleted: the rest is deleted all the same, and then the run
@@ -1345,10 +1371,12 @@ def start_and_join(processes):
 	sys.stdout.flush()
 	sys.stderr.flush()
 	for p in processes:
-		p.start()
-	check_stopped()
+		start_process(p.start)
 	for p in processes:
-		p.join()
+		# a second at a time: on Windows Ctrl+C does not wake a wait without an end, and elsewhere a signal that another
+		# thread of this process takes does not
+		while p.is_alive():
+			p.join(1)
 
 def run_processes(processes):
 	# runs a pass's processes to their end. When the run is stopped before that (Ctrl+C, a signal, an error), they are
@@ -1621,18 +1649,6 @@ def dedup_warning(directory, mountinfo_lines):
 	return (f"Warning! {directory} {reason}. Each worker writes identical files, "
 		"so results may be optimistic. Use -u/--unique_files to make every file unique.")
 
-def zfs_drops_its_cache():
-	# OpenZFS keeps files in a cache of its own, the ARC. posix_fadvise(DONTNEED), which iotest drops cached files with, is
-	# ignored up to 2.2, reaches only the kernel's page cache in 2.3, and evicts from the ARC from 2.4 (zpl_fadvise() in
-	# its zpl_file.c)
-	try:
-		with open('/sys/module/zfs/version') as f:
-			version_text = f.read()
-	except OSError:
-		return False
-	match = re.match(r'([0-9]+)\.([0-9]+)', version_text)
-	return match is not None and (int(match.group(1)), int(match.group(2))) >= (2, 4)
-
 def cache_warning(directory, mountinfo_lines):
 	# for passes that read: a cache that iotest cannot drop
 	mount = find_mount(os.path.realpath(directory), mountinfo_lines)
@@ -1641,8 +1657,9 @@ def cache_warning(directory, mountinfo_lines):
 	fstype, source = mount
 	if fstype in NETWORK_FILESYSTEMS:
 		reason = f"is on {fstype} ({source}), whose server can answer reads from its memory"
-	elif fstype == 'zfs' and not zfs_drops_its_cache():
-		reason = f"is on ZFS ({source}), which can answer reads from its own cache in memory (dropped before a read only from OpenZFS 2.4)"
+	elif fstype == 'zfs':
+		# the ARC: posix_fadvise(DONTNEED) does not reach it, in OpenZFS 2.4 neither (dmu_evict_range() evicts from the dbuf cache)
+		reason = f"is on ZFS ({source}), which can answer reads from its own cache in memory"
 	elif fstype.startswith('fuse'):
 		# the pages iotest drops are those of the FUSE file; mergerfs's own reads leave the real file's in memory (all
 		# 20 MiB of one were still there after the drop, 2026-12-24)
@@ -2627,7 +2644,7 @@ def climain():
 		echo(f'Read target throughput: {format_bytes(read_target)}B/s')
 	if 'benchmark' not in modes and len(modes) == 1:
 		echo(f'Writing to {", ".join(options.directories)}')
-	handle_stop_signals()
+	handle_stop_signals(stop_run)
 	result = None
 	try:
 		if throughput_tuning:
@@ -2635,12 +2652,14 @@ def climain():
 		else:
 			result = run_iotest(options, tl=tl)
 	finally:
-		# however the run ended. Its workers have; the manager may just have been starting when it was stopped
+		# the manager is still there when the stop came as it was started, or a second Ctrl+C as it was asked to end
 		end_processes(multiprocessing.active_children())
 		# after -cl too: a clean-up that was cut short (a second Ctrl+C) leaves files
 		hints = left_trees_hint(options.directories), leftover_hint(options.directories, largest_worker_run, options.file_count)
 		for hint in filter(None, hints):
 			tl.teeprint(hint)
+		# a stop that Python dropped after the last pass's start (in the callback of an object that goes away)
+		check_stopped()
 	if result is not None and (total_failed_ops(result) or result['report_errors']):
 		sys.exit(1)
 	

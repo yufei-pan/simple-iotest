@@ -1,9 +1,11 @@
 import fnmatch
 import multiprocessing
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
@@ -58,14 +60,19 @@ def every_signal_does_what_it_does():
 
 @pytest.fixture
 def started_run():
-    """Starts iotest with 2 workers, in a process group of its own; what a failed test leaves of it is ended. Returns its
-    Popen and a set for the pids of its processes."""
+    """Starts iotest with 2 workers, or program, which calls it, in a process group and with a temporary folder of its own;
+    what a failed test leaves of it is ended. Returns its Popen and a set for the pids of its processes."""
     started = []
 
-    def _start(*args):
-        proc = subprocess.Popen([sys.executable, str(MODULE), "-nl", "-nr", "-z", "-bt", "1", "-pc", "2", *args],
+    def _start(*args, program=None):
+        # not below tmp_path: Python's socket in it has to have a short name
+        temporary = tempfile.mkdtemp(prefix="iotest", dir="/tmp")
+        command = [str(MODULE)] if program is None else ["-c", program]
+        proc = subprocess.Popen([sys.executable, *command, "-nl", "-nr", "-z", "-bt", "1", "-pc", "2", *args],
+                                cwd=str(MODULE.parent), env=dict(os.environ, TMPDIR=temporary),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, start_new_session=True,
                                 preexec_fn=every_signal_does_what_it_does)
+        proc.temporary = temporary
         started.append((proc, set()))
         return started[-1]
 
@@ -83,6 +90,7 @@ def started_run():
                 pass
         proc.stdout.close()
         proc.stderr.close()
+        shutil.rmtree(proc.temporary)
 
 
 # beside the workers, by how they are started: the manager, then the resource tracker, then the fork server
@@ -92,8 +100,9 @@ OTHER_PROCESSES = {"fork": 1, "spawn": 2, "forkserver": 3}
 @pytest.fixture
 def waiting_run(started_run):
     """Starts a run whose workers all wait for --start_at, an hour ahead."""
-    def _start(work, modes, *args):
-        proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "--start_at", str(time.time() + 3600), *args, *modes)
+    def _start(work, modes, *args, program=None):
+        proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "--start_at", str(time.time() + 3600), *args, *modes,
+                                 program=program)
         # printed (and flushed) when the pass's processes start
         assert any("for --start_at (" in line for line in proc.stdout)
         expected = 2 + OTHER_PROCESSES[multiprocessing.get_start_method()]
@@ -123,8 +132,10 @@ def assert_stopped(proc, pids, signame):
         assert err.count("Traceback") == 1 and err.rstrip().endswith("KeyboardInterrupt"), err
     else:
         assert proc.returncode == 128 + getattr(signal, signame), out + err
-        assert "Traceback" not in err
+        assert "Traceback" not in err and "ignored" not in err, err
     assert all_gone(pids)
+    # Python's own: the folder of the manager's socket
+    assert os.listdir(proc.temporary) == []
     return out
 
 
@@ -141,7 +152,7 @@ def test_a_stopped_simultaneous_run_leaves_no_process_and_no_tree(waiting_run, t
 
 @posix_only
 @pytest.mark.parametrize("signame,group,cleanup", [("SIGTERM", False, True), ("SIGTERM", False, False), ("SIGINT", False, True),
-                                                   ("SIGINT", False, False), ("SIGINT", True, True)])
+                                                   ("SIGINT", False, False), ("SIGINT", True, True), ("SIGHUP", True, True)])
 def test_a_stopped_run_cleans_up_or_says_what_it_left(waiting_run, tmp_path, signame, group, cleanup):
     work = tmp_path / "w"
     first = subprocess.run([sys.executable, str(MODULE), "-fs", "1k", "-fc", "2", "-pc", "2", "-d", str(work), "-nl", "-nr", "-z",
@@ -156,6 +167,29 @@ def test_a_stopped_run_cleans_up_or_says_what_it_left(waiting_run, tmp_path, sig
     else:
         assert f"Left 4 test files (4.00 KiB) in {work}; use -cl/--cleanup to remove them." in out
         assert len(list(work.rglob("temp_*.bin"))) == 4
+
+
+@posix_only
+@pytest.mark.parametrize("signames", [("SIGHUP", "SIGTERM"), ("SIGTERM", "SIGTERM")])
+def test_a_second_stop_signal_neither_cuts_the_clean_up_nor_prints_an_error(signames):
+    # both wait when Python looks at the first, as when a login session ends
+    code = "\n".join([
+        "import signal, sys, threading, time, iotest",
+        "iotest.handle_stop_signals(iotest.stop_run)",
+        "signals = [getattr(signal, name) for name in sys.argv[1:]]",
+        "signal.pthread_sigmask(signal.SIG_BLOCK, signals)",
+        # to this thread alone: numpy brings threads of its own, which would take a signal of the process
+        "for number in signals: signal.pthread_kill(threading.get_ident(), number)",
+        "try:",
+        "    signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)",
+        "    time.sleep(5)",
+        "finally:",
+        "    signal.pthread_kill(threading.get_ident(), signals[1])",
+        "    for _ in range(100000): pass",
+        "    print('cleaned up')"])
+    done = subprocess.run([sys.executable, "-c", code, *signames], cwd=str(MODULE.parent), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True, check=False, preexec_fn=every_signal_does_what_it_does)
+    assert (done.returncode, done.stdout, done.stderr) == (128 + getattr(signal, signames[0]), "cleaned up\n", "")
 
 
 def is_made(work, pattern):
@@ -192,32 +226,125 @@ def test_a_stopped_tuning_run_leaves_nothing(started_run, tmp_path, mode):
     work = tmp_path / "w"
     proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "-cl", "-j", str(tmp_path / "o.json"), "-wtpt", "1k", mode)
     assert any("tpt attempt 1:" in line for line in proc.stdout)
-    if sys.version_info < (3, 8):
-        # there a process that the run does not know yet stays
-        time.sleep(0.5)
     send(proc, "SIGTERM")
-    # its output ends when the last of its processes does. Python may print the exception that it dropped while it forked
+    # its output ends when the last of its processes does. Python may print the exception, where it dropped it in the callback
+    # of an object that goes away (one of 300 stops in such a run, 2026-12-25); the run ends all the same
     out, err = proc.communicate(timeout=60)
     assert proc.returncode == 143, out + err
-    assert list(work.iterdir()) == []
+    assert list(work.iterdir()) == os.listdir(proc.temporary) == []
+
+
+# iotest, which gets SIGTERM as it starts its {number}th process: in a hook that Python runs after a fork, where it drops an
+# exception, or right after the fork, when nothing in iotest knows the new process yet
+STOPPED_AT_A_FORK = """
+import multiprocessing, os, signal, iotest
+
+forks = 0
+
+def stop():
+    global forks
+    forks += 1
+    if forks == {number}:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+def fork(real=os.fork):
+    pid = real()
+    if pid:
+        stop()
+    return pid
+
+if {in_hook}:
+    os.register_at_fork(after_in_parent=stop)
+else:
+    os.fork = fork
+multiprocessing.set_start_method("fork")
+iotest.climain()
+"""
 
 
 @posix_only
-@pytest.mark.patches_workers
-def test_a_stop_that_came_while_a_process_was_forked_is_not_lost(run_main, iotest_mod, work_dir, monkeypatch):
-    # Python drops the exception there: the run ends once the pass's processes are started, and they do nothing. They
-    # inherit that the run ignores SIGTERM by then, so to be ended by it is not enough
-    monkeypatch.setattr(iotest_mod, "stopped_by", signal.SIGTERM)
-    # what the first processes of the run do
-    monkeypatch.setattr(iotest_mod, "benchmarkGenSpeed", lambda *args: (work_dir / "done").write_text(""))
-    before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    try:
-        with pytest.raises(SystemExit) as stopped:
-            run_main(["write"], process_count=2)
-    finally:
-        signal.signal(signal.SIGTERM, before)
-    assert stopped.value.code == 143
-    assert list(work_dir.iterdir()) == []
+@pytest.mark.parametrize("in_hook", [False, pytest.param(True, marks=pytest.mark.skipif(sys.version_info < (3, 7), reason="no such hooks"))])
+# the manager, then beside one process of the generation benchmark the first of the layout pass and of the timed one
+@pytest.mark.parametrize("number", [1, 3, 5])
+def test_a_stop_that_comes_while_a_process_is_started_ends_the_run(started_run, tmp_path, number, in_hook):
+    work = tmp_path / "w"
+    proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "--start_at", str(time.time() + 3600), "simultaneous",
+                             program=STOPPED_AT_A_FORK.format(number=number, in_hook=in_hook))
+    # its output ends when the last of its processes does
+    assert_stopped(proc, pids, "SIGTERM")
+    assert list(work.iterdir()) == []
+
+
+# iotest, which gets SIGTERM while Python drops what is raised: in the callback of an object that goes away once the only pass is done
+STOPPED_IN_A_CALLBACK = """
+import os, signal, weakref, iotest
+
+class Object:
+    pass
+
+def goes_away(*args, real=iotest.pass_time):
+    thing = Object()
+    weakref.finalize(thing, os.kill, os.getpid(), signal.SIGTERM)
+    del thing
+    return real(*args)
+
+iotest.pass_time = goes_away
+iotest.climain()
+"""
+
+
+@posix_only
+def test_a_stop_that_python_drops_is_not_forgotten(started_run, tmp_path):
+    work = tmp_path / "w"
+    proc, _ = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "-cl", "write", program=STOPPED_IN_A_CALLBACK)
+    out, err = proc.communicate(timeout=60)
+    assert "SystemExit: 143" in err
+    assert proc.returncode == 143, out + err
+    assert list(work.iterdir()) == os.listdir(proc.temporary) == []
+
+
+# what a stop signal must not depend on: a worker that takes no notice of SIGTERM, as one that Python has just forked (it drops
+# the signals that came until then) ...
+DEAF_WORKERS = """
+import multiprocessing, signal, time, iotest
+
+def deaf(*args):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    print("deaf", flush=True)
+    time.sleep(3600)
+
+iotest.benchmarkGenSpeed = deaf
+multiprocessing.set_start_method("fork")
+iotest.climain()
+"""
+
+# ... and the main process's wait, which a signal does not wake when another thread takes it (nor Ctrl+C on Windows)
+A_THREAD_TAKES_THE_SIGNAL = """
+import signal, threading, time, iotest
+
+threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGHUP])
+iotest.climain()
+"""
+
+
+@posix_only
+def test_a_worker_that_takes_no_notice_of_signals_ends_too(started_run, tmp_path):
+    proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(tmp_path / "w"), "write", program=DEAF_WORKERS)
+    for _ in range(2):
+        assert any("deaf" in line for line in proc.stdout)
+    pids.update(descendants(proc.pid))
+    send(proc, "SIGTERM")
+    assert_stopped(proc, pids, "SIGTERM")
+
+
+@posix_only
+def test_a_stop_signal_that_another_thread_takes_ends_the_run(waiting_run, tmp_path):
+    work = tmp_path / "w"
+    proc, pids = waiting_run(work, ["simultaneous"], program=A_THREAD_TAKES_THE_SIGNAL)
+    send(proc, "SIGHUP")
+    assert_stopped(proc, pids, "SIGHUP")
+    assert list(work.iterdir()) == []
 
 
 @posix_only
@@ -232,32 +359,17 @@ def test_a_second_stop_signal_does_not_cut_the_clean_up_short(waiting_run, tmp_p
 
 
 @posix_only
-def test_after_the_first_stop_signal_the_others_are_ignored(iotest_mod, monkeypatch):
-    monkeypatch.setattr(iotest_mod, "stopped_by", None)
-    before = {stop_signal: signal.getsignal(stop_signal) for stop_signal in iotest_mod.STOP_SIGNALS}
-    assert set(before) == {signal.SIGTERM, signal.SIGHUP}
-    try:
-        with pytest.raises(SystemExit) as stopped:
-            iotest_mod.stop_run(signal.SIGTERM, None)
-        assert stopped.value.code == 143
-        assert {signal.getsignal(stop_signal) for stop_signal in before} == {signal.SIG_IGN}
-    finally:
-        for stop_signal, handler in before.items():
-            signal.signal(stop_signal, handler)
-
-
-@posix_only
 def test_an_ignored_hangup_stays_ignored(tmp_path):
-    # nohup iotest ... &
+    # nohup iotest ... &, and then the terminal is closed: every process of its group gets the signal
     work = tmp_path / "w"
     proc = subprocess.Popen(
         [sys.executable, str(MODULE), "-fs", "1k", "-fc", "2", "-pc", "2", "-d", str(work), "-nl", "-nr", "-z", "-bt", "1",
          "--start_at", str(time.time() + 10), "write"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, start_new_session=True,
         preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
     # the signal reaches it while it waits, not after it is done
     waits = any("for --start_at (" in line for line in proc.stdout)
-    proc.send_signal(signal.SIGHUP)
+    send(proc, "SIGHUP", group=True)
     out, err = proc.communicate(timeout=60)
     assert waits
     assert proc.returncode == 0, out + err
@@ -383,7 +495,7 @@ def test_a_clean_up_that_was_cut_short_says_what_is_left(iotest_mod, rec_tl, wor
         raise KeyboardInterrupt
 
     monkeypatch.setattr(iotest_mod, "cleanup_worker_files", cut_short)
-    monkeypatch.setattr(iotest_mod, "handle_stop_signals", lambda: None)
+    monkeypatch.setattr(iotest_mod, "handle_stop_signals", lambda handler: None)
     monkeypatch.setattr(iotest_mod.Tee_Logger, "teeLogger", lambda **k: rec_tl)
     monkeypatch.setattr(sys, "argv", ["iotest", "-fs", "1k", "-fc", "2", "-pc", "1", "-bt", "1", "-nr", "-z", "-d", str(work_dir),
                                       "-cl", "write"])
