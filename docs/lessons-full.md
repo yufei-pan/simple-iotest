@@ -1,0 +1,37 @@
+# Lessons: full entries
+
+Why this project's APIs, formats and agreed behaviours had to change. `lessons.md` has one line per
+entry: read that first, and look entries up here by date and name rather than reading this whole. New
+entries go last, in the same commit as the change:
+
+```markdown
+## YYYY-MM-DD <short name>
+- Changed: ...
+- Why we had to change: ...
+- Original design was wrong because: ...
+- Lesson: ...
+```
+
+## 2026-12-25 iotest 3.73.0: whoever does the work says when it was done
+- Changed: the wall time behind the sync figures (`bytes_per_s_sync`, `iops_sync` and `io_time_pct` in the JSON, `totalTime` in what `run_iotest()` returns) runs to the end of the last worker's last operation, by the workers' own records, and in `simultaneous` each role has its own. A pass whose workers all died has no `totalTime`. The fields are the same.
+- Why we had to change: the main process took the time after `join()`. In `simultaneous` it joined the writers first, then the readers, so the readers' figures were over the longer of the two times, and `-rtpt` tuned on them. In every mode the time counted the workers' hand-over to the manager and their exit, which is most of a `meta` pass of 50 files a process.
+- Original design was wrong because: "when I have seen them all end" was taken for "when they were done". The two are close for a long pass of one role, which is what it was written for; `simultaneous` (3.66.0) and `meta` (3.70) kept the clock and lost the condition.
+- Lesson: whoever does the work says when it was done; the one that waits measures its own waiting.
+
+## 2026-12-25 iotest 3.73.0: a timed pass does only what it is named after
+- Changed: files that a `read` or `random` pass would not find are written by an untimed layout pass before it, as `simultaneous` already did; when one cannot be written, the pass is skipped and the failures are under the result key `layout`. Before, the worker wrote them inside the timed pass, and one it could not write was a failed `read` operation.
+- Why we had to change: `iotest r` in a new directory, at another `-fs` or at a larger `-pc` than the write before it reported sync figures that counted the writes as reading. The only sign was a log line that the default (`-q`) suppresses.
+- Original design was wrong because: it made the read work at any price, inside the thing it measured. Later versions built on it: a prediction of which worker would write in which pass, a second buffer in the memory estimate and content made ahead of the barrier, all of which went with it.
+- Lesson: prepare before the clock starts, and do not measure when the preparation failed.
+
+## 2026-12-25 iotest 3.73.0: a search ends on the best it saw, not on its last try
+- Changed: `-wtpt` and `-rtpt` end (exit 0) on the setting with the fewest workers that reached the target. Before, an attempt that missed after one that had not, or the 20th attempt, ended the run with exit 1.
+- Why we had to change: 36 processes moving 36 units, asked for 10.5, went to 10 (rounded down), missed, and exited 1 with "Overshot"; `simultaneous` moved one worker an attempt and from 36 processes ran out of attempts with the target met 20 times.
+- Original design was wrong because: each of the three tuners decided on its last measurement alone, and only one of them remembered an earlier one, on one of its ways out. The tests stubbed a bandwidth that did not depend on the process count, which no storage has.
+- Lesson: a search carries the best it saw to every way out, and is tested on a model of what it searches.
+
+## 2026-12-25 iotest 3.73.0: a check never mends what it finds before it has reported it
+- Changed: with `--verify`, a `read` pass that comes first in a run writes nothing: a file that is missing or of another size is a failed read (exit 1). In a `random` pass, and a `read` after `comprehensive`, missing files are still laid out, since they are normal there, but never one that is there at another size. `iotest --verify read` in an empty directory now fails every read; it used to write the files and pass.
+- Why we had to change: with one file cut to 500,000 bytes, one emptied and one deleted, `--verify r` reported 6 reads, none failed, exit 0, and all files whole again.
+- Original design was wrong because: `--verify` (3.70) was added to a read that already wrote what it did not find, and its tests damaged files only in ways that kept their size.
+- Lesson: a check does not repair before it reports; test it with the loss of a whole thing, not only with damage inside one.

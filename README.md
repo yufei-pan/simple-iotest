@@ -4,7 +4,7 @@ Ever feel like fio is too complicated and too optimized? Well, simple-iotest cov
 
 Using the most simple non-optimized write() or writev() (just like your code!) to test file system io performance.
 
-Warning: a worker that writes or reads holds a whole test file in memory (random and comprehensive workers, and a reader that recreates missing files, two of them; index and meta workers none), unless `-bs` is set: then up to 16 MiB of test data and one block. iotest also keeps about 80 to 140 bytes per operation for the results until the run ends (70 to 110 more with `-tl`). Before it starts, it estimates the memory the run needs: if that is more than the available memory plus swap, it lowers the process count (a simultaneous run keeps 2); if it is more than 90% of the available memory, it warns and waits 15 seconds before going on.
+Warning: a worker that writes or reads holds a whole test file in memory (random and comprehensive workers two of them; index and meta workers none), unless `-bs` is set: then up to 16 MiB of test data and one block. iotest also keeps about 80 to 140 bytes per operation for the results until the run ends (70 to 110 more with `-tl`). Before it starts, it estimates the memory the run needs: if that is more than the available memory plus swap, it lowers the process count (a simultaneous run keeps 2); if it is more than 90% of the available memory, it warns and waits 15 seconds before going on.
 
 Note:
 	Tee_Logger is a required dependency and is installed automatically. Results are also logged to `/var/log/` by default (change it with `-ld`, or turn it off with `-nl`) for future keeping.
@@ -36,9 +36,9 @@ Default mode is **write** (`w`) when no mode is specified.
 - `-bs, --block_size`: Writes and reads each file in calls of this size (same units as `-fs`), so large files need little memory and small-I/O patterns can be tested. Each worker reads into a one-block buffer and writes from up to 16 MiB of its test data plus one block, made before the timed pass. Without `-z`, the written data does not repeat within any 16 MiB (ZFS's largest recordsize), so storage compression cannot shrink the file and inflate the write figures (`-z` data still compresses). A short write or read is retried with the rest of its block, and a written file is synced once, after its last block. An operation is still one whole file: its time covers every block, and IOPS count files. With `-u`, each chunk is stamped just before it is written, inside the timed write (without `-bs`, the whole file is stamped before the timer starts). Default: unset, one call per file; a block size at least the file size is the same as unset.  
 - `-fc, --file_count`: Number of files to process per worker (default: 50).  
 - `-pc, -t, --process_count`: Number of worker processes (default: 36).  
-- `-ts, --total_size`: Total size target. If one of `-fs`, `-fc` and `-pc` is omitted, it is calculated to fit this total (the file count first, then the file size, then the process count); it is ignored, with a warning, when all three are given.  
-- `-wtpt, --write_target_throughput`: Target sync write throughput (e.g. `500m`, `2g`); auto-tunes the first write pass.  
-- `-rtpt, --read_target_throughput`: Target sync read throughput; auto-tunes the first read pass. For simultaneous mode with both targets, the initial writer/reader split is estimated from the target ratio before tuning.  
+- `-ts, --total_size`: Total size target. The first of `-fc`, `-fs` and `-pc` that is omitted is calculated to fit this total; when even one of it is too much (one file per worker, say), the next omitted one is calculated too. When all three are given `-ts` is ignored, and when those given cannot fit the total the run says what it takes, each with a warning.  
+- `-wtpt, --write_target_throughput`: Target sync write throughput (e.g. `500m`, `2g`). Tunes the first write pass: starting from `-pc` (never more), it looks for the fewest processes that reach the target, and ends within 10% above it or as close as it came.  
+- `-rtpt, --read_target_throughput`: Target sync read throughput; the same for the first read pass. In simultaneous mode it is the writers and readers that are tuned: with one target the other role gets the other processes.  
 - `-d, --directory`: Directory for file operations.  
 - `-ld, --log_directory`: Directory for the log files (default: `/var/log/`).  
 - `-q, --quiet`: Kept for compatibility: quiet is the default.  
@@ -46,10 +46,10 @@ Default mode is **write** (`w`) when no mode is specified.
 - `-S, --stealth`: Suppresses the console output and the verbose log file. It implies `-nr`, so no CSV or report files are written (`-tl` still writes the timeline). Worker progress digits still go to stdout unless `-j -` sends the JSON there (the digits then go to stderr).  
 - `-z, --zeros`: Uses zero-filled data instead of random.  
 - `-u, --unique_files`: Stamps every 512-byte block with (file, block, worker) so no two blocks of the run are identical, even with `-z`. By default each worker writes the same buffer to all its files, which storage with deduplication (ZFS `dedup=on`, NetApp, Pure, VAST, ...) can store once and report as optimistic. iotest warns when a target directory is on ZFS with dedup enabled or on NFS/SMB. Stamping adds a few ms per 30 MiB file to sync times.  
-- `--verify`: Makes every test file self-checking, for storage acceptance tests. Each file ends with the 4-byte CRC-32 (little-endian, as `zlib.crc32` computes it) of the bytes before it, and every read (`read`, `random`, `comprehensive` and the `simultaneous` readers) checks it, in this run or any later one. A mismatch fails that read with `verify failed: <path>: CRC-32 mismatch (stored 0x…, computed 0x…)`, so it counts in the failed ops and iotest exits 1. It detects bit flips and torn or misplaced writes (`--verify` implies `-u`, so a block in the wrong place changes the CRC), but not a lost write that left an older, intact file of the same name. Files written without `--verify` fail the check. Needs a file size of at least 28 bytes (exit 2 otherwise). It costs one CRC-32 pass over every byte written and read (about 8 GiB/s per core): without `-bs` it runs outside the op time, so only the sync figures include it; with `-bs` it runs inside it.  
-- `-cl, --cleanup`: Deletes the test files when the run ends. By default they are kept so a later `read` run can reuse them (the default settings leave about 53 GiB). Before writing, iotest checks free space per filesystem and refuses to start (exit 1) if the run would not fit.  
+- `--verify`: Makes every test file self-checking, for storage acceptance tests. Each file ends with the 4-byte CRC-32 (little-endian, as `zlib.crc32` computes it) of the bytes before it, and every read (`read`, `random`, `comprehensive` and the `simultaneous` readers) checks it, in this run or any later one. A mismatch fails that read with `verify failed: <path>: CRC-32 mismatch (stored 0x…, computed 0x…)`, so it counts in the failed ops and iotest exits 1. So does a file that is not there at its size: `iotest --verify ... read` checks what an earlier run with the same `-fs`, `-fc` and `-d` wrote, and writes nothing. It detects bit flips and torn or misplaced writes (`--verify` implies `-u`, so a block in the wrong place changes the CRC), but not a lost write that left an older, intact file of the same name. Files written without `--verify` fail the check. Needs a file size of at least 28 bytes (exit 2 otherwise). It costs one CRC-32 pass over every byte written and read (about 8 GiB/s per core): without `-bs` it runs outside the op time, so only the sync figures include it; with `-bs` it runs inside it.  
+- `-cl, --cleanup`: Deletes the test files when the run ends, also when it fails or is [stopped](#stopping-a-run). By default they are kept so a later `read` run can reuse them (the default settings leave about 53 GiB). Before writing, iotest checks free space per filesystem and refuses to start (exit 1) if the run would not fit.  
 - `-nl, --no_log`: Disables log file creation.  
-- `-addr, --message_end_point_address`: Posts a short report of each result to this URL, as Discord-style JSON (`{"content": "..."}`) with a `POST`. A failure to post is logged and does not change the exit code.  
+- `-addr, --message_end_point_address`: Posts a short report of each result to this URL, as Discord-style JSON (`{"content": "..."}`) with a `POST`. A failure to post is logged and does not change the exit code. The log and the messages name only the URL's host and port.  
 - `--threshold_to_report_anomaly`: Adds a warning to the report when a mode's 99th-percentile latency is more than this many times its 1st-percentile latency (default: 0, off).  
 - `-bt, --benchmark_time`: Seconds to spend benchmarking test data generation speed before the run (default: 5).  
 - `-nr, --no_report`: Disables result report creation.  
@@ -58,14 +58,14 @@ Default mode is **write** (`w`) when no mode is specified.
 
 ### Modes
 - `write` / `w`: Only file writes (default).  
-- `read` / `r`: Only file reads.  
+- `read` / `r`: Only file reads. Files that are missing or not `-fs` in size are written first, by a layout pass that is not timed; those that are there are left as they are. If the layout pass cannot write every file, the timed pass is skipped, the failures are reported under the result key `layout` (`Failed layout ops: <failed> of <files>`, an empty `layout_time` column in the CSV), and iotest exits 1. With `--verify` a `read` pass that comes first has no layout pass.  
 - `index` / `i`: Create and remove temporary index folders.  
 - `meta` / `m`: Metadata rates, like mdtest: three timed passes, each with its own start barrier, that create, stat, then unlink `-fc` empty files per process (`<directory>/0000/meta/meta_<i>`, ...). Results are under the keys `meta_create`, `meta_stat` and `meta_unlink`, with IOPS and latency but no bandwidth; `-fs` and `-bs` do not apply. The files and their meta directories are gone after the unlink pass (leftovers of an interrupted run are removed, untimed, before the create pass), and a file missing in the stat or unlink pass is a failed operation.  
 - `benchmark` / `b`: Only measures how fast the test data can be generated; no test files are written.  
-- `random`: Random read/write steps. Reads and writes are reported separately, as `random_write` and `random_read` (and as separate CSV columns); both use the whole pass's wall time for the sync figures.  
+- `random`: Random read/write steps, after the same layout pass as `read`. Reads and writes are reported separately, as `random_write` and `random_read` (and as separate CSV columns); both use the whole pass's wall time for the sync figures.  
 - `comprehensive` / `c`: write → move → stat → read per file. Each section ends with a note that its sync figures are estimates: the pass time is split across write/move/stat/read by their share of op time.  
 - `rw` / `wr`: Run write, then read sequentially in batch mode.  
-- `simultaneous` / `s`: Pre-writes read targets, then runs half the workers writing and half reading concurrently on separate files. Removes all temp files when done. It needs at least 2 processes, a writer and a reader: `-pc 1` exits 2, and the memory check keeps 2. If this layout pass cannot write every read file, the timed pass is skipped, the failures are reported under the result key `layout` (`Failed layout ops: <failed> of <read files>`, an empty `layout_time` column in the CSV), and iotest exits 1.  
+- `simultaneous` / `s`: Writes the files to read in a layout pass, as `read` does, then runs half the workers writing and half reading concurrently on separate files. Each role's sync figures are over its own time. Removes all temp files when done. It needs at least 2 processes, a writer and a reader: `-pc 1` exits 2, and the memory check keeps 2.  
 - `rwi` / `wri`: Run write, then read, then index sequentially in batch mode.
 
 Example:
@@ -83,10 +83,18 @@ iotest -fs 50m -fc 20 -pc 8 -d /tmp/iotest simultaneous
 ### Test files
 Each worker keeps its files in a directory of its own, named by its number padded to 4 digits whatever the process count: `<directory>/0000/temp_<i>.bin`, `<directory>/0001/temp_<i>.bin`, ... (`<i>` is padded to the width of `-fc`). With several `-d` directories, worker `n` uses directory `n` modulo their count. So runs at different process counts share files: a `-pc 9` read reads the files a `-pc 12` write left in `0000` to `0008`, and `-cl` and the leftover hint cover only the workers the run used. `meta` uses `<directory>/0000/meta/` and so on, and `simultaneous` uses `<directory>/.iotest_simul_<datetime>/worker_0000/` and so on.
 
-Upgrading from 3.69 or earlier: worker directories used to be padded to the width of the process count (`0`, `1`, ... or `00`, `01`, ...). Test files left in those directories are not reused (a `read` run recreates its files in `0000`, ...) and not removed by `-cl`: delete them by hand.
+A test file is always a file of its own, and so is a result file: where the name is taken by a link or anything else than a plain file, iotest puts a new file in its place. A worker's directory that is a link to another is refused: its operations fail. (`-d` itself may be a link.)
+
+Upgrading from 3.69 or earlier: worker directories used to be padded to the width of the process count (`0`, `1`, ... or `00`, `01`, ...). Test files left in those directories are not reused (a `read` run writes its files anew in `0000`, ...) and not removed by `-cl`: delete them by hand.
+
+### Stopping a run
+Ctrl+C, SIGTERM (`kill`, `timeout`, a job scheduler) and SIGHUP end a run's processes, remove the files of `simultaneous`, and then delete the test files (`-cl`) or say how many are left. Under `nohup` SIGHUP is ignored.
+
+SIGKILL leaves the files where they are. A later run says what it finds: the test files in the hint at its end, and any `.iotest_simul_<datetime>` directory by name, which it does not delete, as that run may still be going on another host. The killed run's processes end by themselves (from Python 3.8; before that its `Manager` process stays and has to be killed too).
 
 ### Measurement notes
-- Page cache: after each write is synced, iotest drops the file's pages (`posix_fadvise(DONTNEED)`) and before each read it does the same, so results reflect the storage. On macOS, which has no `posix_fadvise`, `F_NOCACHE` is set on every test file instead. On Windows neither exists, so reads may be served from cache.
+- Call and sync: the `call` figures are over the time spent inside the operations. The `sync` figures are over the wall time from the pass's common start until its last worker (in `simultaneous`, the role's last worker) is done with its last file; what a worker does after that is not counted.
+- Page cache: after each write is synced, iotest drops the file's pages (`posix_fadvise(DONTNEED)`) and before each read it does the same, so reads come from the storage. On macOS, which has no `posix_fadvise`, `F_NOCACHE` is set on every test file instead. Reads can still come from a memory that iotest cannot drop: OpenZFS's own cache before 2.4, the server's on NFS and SMB, the program's behind a FUSE filesystem such as mergerfs (iotest warns on all of these), and the page cache on Windows, which has neither call. Read more than that memory holds there (`-ts`).
 - Start delay: each pass starts at a common time, far enough ahead for the workers to start, make their file content (timed by the generation benchmark) and allocate their read buffers; the `Read buffer alloc time` and `Process start delay` lines show the estimate.
 - Late starts: workers wait for a common start time. If some reach it late (for example, a slow start under heavy load), the report adds a line such as `Late starts:  3 of 36 workers, up to 0.0412 s late (sync figures include the delay)` and a warning is logged, even without `-v`. The returned result also carries them as `late_starts`.
 
@@ -96,7 +104,7 @@ With `-tl/--timeline`, iotest also writes `<name>_ops.csv` (next to the other re
 Recording it does no I/O in the timed passes: each worker keeps its operations in compact arrays and hands them over after its last one. It costs about 70 (meta) to 110 bytes of memory per operation, on top of the 80 to 140 every run needs for its results, and the memory check counts both: `-pc 64 -fc 100000 meta` (19.2 million operations) is estimated at about 1.5 GB for its results and 1.3 GB more with `-tl`.
 
 ### JSON summary
-`--json` is meant for collecting runs from many hosts (for example launched with `mssh`). Top level: `tool`, `version`, `host`, `started` (local time with UTC offset), `options` (`file_size`, `file_count`, `process_count` as requested, `directories`, `modes`, `zeros`, `unique` (also `true` with `--verify`), `start_at`, `block_size` as requested or `null`, `verify`, `timeline`), `start_late_s` (seconds the synchronized first pass started after `--start_at`, `0.0` when on time, `null` without `--start_at` or when no timed pass ran, e.g. the `simultaneous` layout failed), `results`, `failed_ops` and `report_errors`. `results` has one entry per result key (`write`, `read`, `random_write`, ..., and `layout` for a simultaneous layout pass that failed, with `ops` 0 and `failed` the read files it could not write), each with `ops`, `failed`, `first_error`, `process_count` (the count that ran, which the memory check can lower), `total_bytes`, `bytes_per_s_call`, `bytes_per_s_sync`, `io_time_pct`, `iops_call`, `iops_sync`, `latency_s` (`avg`, `median`, `p1`, `p99`, `p99_9`, `max`, in seconds; `null` when no op succeeded), `sync_estimated`, `late_workers` and `max_late_s`. Values that do not apply (bytes for `index`, for example) are `null`.
+`--json` is meant for collecting runs from many hosts (for example launched with `mssh`). Top level: `tool`, `version`, `host`, `started` (local time with UTC offset), `options` (`file_size`, `file_count`, `process_count` as requested, `directories`, `modes`, `zeros`, `unique` (also `true` with `--verify`), `start_at`, `block_size` as requested or `null`, `verify`, `timeline`), `start_late_s` (seconds the synchronized first pass started after `--start_at`, `0.0` when on time, `null` without `--start_at` or when no timed pass ran, e.g. its layout pass failed), `results`, `failed_ops` and `report_errors`. `results` has one entry per result key (`write`, `read`, `random_write`, ..., and `layout` for a layout pass that failed, with `ops` 0 and `failed` the files it could not write), each with `ops`, `failed`, `first_error`, `process_count` (the count that ran, which the memory check can lower), `total_bytes`, `bytes_per_s_call`, `bytes_per_s_sync`, `io_time_pct`, `iops_call`, `iops_sync`, `latency_s` (`avg`, `median`, `p1`, `p99`, `p99_9`, `max`, in seconds; `null` when no op succeeded), `sync_estimated`, `late_workers` and `max_late_s`. Values that do not apply (bytes for `index`, for example) are `null`.
 
 ### Multi-host runs
 `--start_at EPOCH` makes every host begin its first timed pass at the same wall-clock instant (seconds since the Unix epoch, e.g. `$(date -d '+1 min' +%s)`), so the storage sees the combined load. Compute the time once, locally, and pass it to every host:
@@ -106,15 +114,16 @@ mssh node[1-8] "iotest -d /scratch/\$(hostname) --start_at $T -j /scratch/iotest
 ```
 - Each host needs its own `-d` directory (as `$(hostname)` above). On a shared directory the hosts' worker files collide, their result files can get identical names (every part of the name, including the datetime to the second, can match across a fan-out) and overwrite each other, and simultaneous mode's `.iotest_simul_<datetime>` trees collide.
 - The hosts' clocks must be in sync (NTP/chrony); iotest cannot correct for skew.
-- Only the first timed pass is synchronized (for `simultaneous`, the pass after its layout pass); later passes start as usual.
-- The time must be in the future when iotest parses its arguments, otherwise it exits with `2`. Leave enough time for the file generation benchmark; if less than the usual process start delay remains when the pass is scheduled, it starts after that delay instead, a warning says how late, and the report notes it.
+- Only the first timed pass is synchronized (a layout pass is not timed and comes before it); later passes start as usual.
+- The time must be in the future when iotest parses its arguments, otherwise it exits with `2`. Leave enough time for the file generation benchmark and for the layout pass of `simultaneous`, or of a `read` whose files are not there; if less than the usual process start delay remains when the pass is scheduled, it starts after that delay instead, a warning says how late, and the report notes it.
 - It cannot be combined with `-wtpt`/`-rtpt`.
 - iotest prints `Waiting until <local time> for --start_at (<N.N> s)` while it waits. The report starts with `Synchronized start at <local time> (--start_at)`, and the JSON `options` carry `start_at` and the top level `start_late_s`.
 
 ### Exit codes
 - `0`: the run completed and every operation succeeded.
-- `1`: at least one I/O operation failed (the report shows how many and the first error; a `--verify` mismatch counts as a failed read), the target does not have enough free space (nothing is written), throughput tuning could not reach its target, `simultaneous` could not write its read files (that pass's timed part does not run; the failures count as failed `layout` ops), or a result file could not be written (the report is still printed).
+- `1`: at least one I/O operation failed (the report shows how many and the first error; a `--verify` mismatch counts as a failed read), the target does not have enough free space (nothing is written), throughput tuning could not reach its target, a layout pass could not write every file (the timed pass that reads them does not run; the failures count as failed `layout` ops), or a result file could not be written (the report is still printed).
 - `2`: invalid arguments, e.g. `-fc 0` or an unparseable `-fs`.
+- `143`, `129`: [stopped](#stopping-a-run) by SIGTERM or SIGHUP.
 
 Check the available arguments with `-h` or `--help` for more details.
 
@@ -153,8 +162,8 @@ options:
   -t, -pc, --process_count PROCESS_COUNT
                         Number of processes to run concurrently (default:36)
   -ts, --total_size TOTAL_SIZE
-                        Total size target. If -fs/-fc/-pc is omitted, auto-calculate one missing arg to fit this total
-                        size.
+                        Total size target. What is omitted of -fc, -fs and -pc is calculated to fit it, in that order
+                        and only as far as needed.
   -d, --directory DIRECTORY
                         Directory to put the files in. Repeat -d to round-robin workers across directories
                         (default:<pwd>)
@@ -194,6 +203,29 @@ options:
                         min' +%s)), so several hosts start together. Clocks must be in sync
   -V, --version         show program's version number and exit
 ```
+
+## Upgrading to 3.73.0 from 3.72.0
+
+Nothing needs doing: the options, test files, CSV columns, JSON fields and timeline are unchanged. Some figures of older versions were wrong, though. Of kept results, throw away:
+
+| Figures | When | How far off | Since |
+|---|---|---|---|
+| `read` of `simultaneous`: sync bandwidth, IOPS and `IO time %` | its readers were done before its writers | too low by the ratio of the two times, however large: a tenth of the true figure when the writers took ten times as long | 3.66.0 |
+| `read`, `random_read` and `random_write`: the same three | the run had to write files first: a new directory, another `-fs` or `-fc`, a larger `-pc` than the write before it, or `read` after `comprehensive` | too low, with no limit: the writes counted as part of the pass (half the true figure when they took as long as the reads) | every version |
+| `read` and `random_read`: call bandwidth and IOPS, latencies | the same | too good: each file was read right after it was written, partly from memory (13 times on one disk) | every version |
+| every mode's sync figures | passes that take well under a second | too low: the workers' exit counted, about 5 ms a pass with 4 processes and more with more. A default `meta` came out 3 to 21 times too low | every version (`meta`: 3.70.0) |
+
+Reads can also have come from memory, and still can, on NFS, SMB, ZFS before OpenZFS 2.4 and FUSE filesystems (mergerfs among them): iotest now says so.
+
+What else changes:
+- `read` and `random` write what is missing in a layout pass before the timed one, and skip the timed pass when that fails (result key `layout`, exit 1).
+- `--verify` with a `read` pass that comes first reports a file that is missing or of another size as a failed read (exit 1). 3.72.0 wrote a new one, read that and exited 0.
+- `-wtpt`/`-rtpt` end on the fewest workers that reached the target. 3.72.0 often exited 1 ("Overshot", "exceeded maximum attempts") where a setting had reached it, took the wrong count for two targets, and failed on two write passes (`w r w`).
+- SIGTERM and SIGHUP end the whole run, and `-cl` and the hint about the files left work however a run ends ([Stopping a run](#stopping-a-run)). 3.72.0's workers went on without their main process, and its manager process stayed for good.
+- `-ts` smaller than one file per worker is what the run writes. `-ts 100m` wrote 1.05 GiB.
+- A worker's directory that is a link to another is refused ([Test files](#test-files)).
+- The log and the messages name only the host and port of `-addr`.
+- For code that imports iotest: `worker()` has no `recreates` parameter and no longer writes files it does not find, `run_layout()` and `layout_worker()` replace `run_simultaneous_layout()` and `layout_read_worker()`, `tune_for_targets()` is the one way into the tuners, and `totalTime` has no entry for a pass whose workers all died.
 
 ## Upgrading to 3.72.0 from 3.71.0
 
