@@ -80,8 +80,8 @@ def test_tuning_attempt_readers_find_the_layout_of_a_larger_count(iotest_mod, wo
     assert sorted(p.name for p in simul.iterdir()) == [f"worker_{c:04d}" for c in range(11)]
 
 
-# what writing to a directory raises: Windows refuses it as a permission error
-BLOCKED_ERROR = "PermissionError" if sys.platform == "win32" else "IsADirectoryError"
+# what writing where a directory is raises: elsewhere than on Linux it is refused as a permission error
+BLOCKED_ERROR = "IsADirectoryError" if sys.platform == "linux" else "PermissionError"
 
 
 def block_layout(iotest_mod, work_dir, run_id, counters, name="read_1.bin"):
@@ -168,12 +168,12 @@ def test_a_layout_worker_that_dies_fails_all_its_files_once(iotest_mod, run_main
     # content, say): all 3 of its files count as failed, the first not twice
     real_write = iotest_mod.FileContent.write
 
-    def write(self, file_name, index, quiet=False):
+    def write(self, file_name, index, quiet=False, folder=None):
         if "worker_0001" in file_name:
             if index == 0:
                 return None, "OSError: first file"
             raise MemoryError
-        return real_write(self, file_name, index, quiet)
+        return real_write(self, file_name, index, quiet, folder)
 
     monkeypatch.setattr(iotest_mod.FileContent, "write", write)
     result = run_main(["simultaneous"], process_count=2, file_count=3, tl=rec_tl)

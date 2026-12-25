@@ -316,7 +316,7 @@ class FileContent:
 		if self.content is None:
 			self.content = make_file_content(content_size(self.file_size, self.block_size), self.zeros, self.unique)
 
-	def write(self, file_name, index, quiet=False):
+	def write(self, file_name, index, quiet=False, folder=None):
 		self.prepare()
 		stamp = None
 		seal = None
@@ -330,13 +330,86 @@ class FileContent:
 			seal = CrcTrailer(self.file_size).seal
 		elif self.verify:
 			CrcTrailer(self.file_size).seal(memoryview(self.content), 0)
-		return create_file(file_name, self.content, self.file_size, quiet=quiet, block_size=self.block_size, stamp=stamp, seal=seal)
+		return create_file(file_name, self.content, self.file_size, quiet=quiet, block_size=self.block_size, stamp=stamp, seal=seal, folder=folder)
 
 def make_file_content(file_size, zeros, unique):
 	if zeros:
 		# stamp_unique edits the buffer in place, so -u needs a mutable one
 		return bytearray(file_size) if unique else b'\x00' * file_size
 	return almost_urandom(file_size)
+
+# A test file is always a file of its own, in a folder of its own: iotest makes each one new and never writes through
+# a link. The same goes for the result files in -d
+class WorkFolder:
+	# a worker's directory below one of the -d directories, held open: what is made or removed in it goes by plain names
+	# in the open folder. Each folder on the way is opened in the one above it, and one that is a link is an error. Windows
+	# has no such calls: there everything goes by path
+	by_descriptor = os.open in os.supports_dir_fd
+
+	def __init__(self, directory, work_dir, make=False):
+		self.path = work_dir
+		self.fd = None
+		if not self.by_descriptor:
+			if make:
+				os.makedirs(work_dir, exist_ok=True)
+			return
+		# O_PATH (Linux) needs no permission to list -d itself, which a shared scratch directory may not give
+		self.fd = os.open(directory, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY)
+		try:
+			for name in os.path.relpath(work_dir, directory).split(os.sep):
+				self.step_into(name, make)
+		except OSError as e:
+			self.close()
+			e.filename = work_dir
+			raise
+
+	def step_into(self, name, make):
+		if make:
+			try:
+				os.mkdir(name, dir_fd=self.fd)
+			except FileExistsError:
+				pass
+		inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+		self.close()
+		self.fd = inner
+
+	def close(self):
+		if self.fd is not None:
+			os.close(self.fd)
+			self.fd = None
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, *_):
+		self.close()
+
+	def names(self):
+		return os.listdir(self.path if self.fd is None else self.fd)
+
+	def remove(self, name, remove=os.remove):
+		# what is not there, or cannot go, stays
+		try:
+			remove(os.path.join(self.path, name) if self.fd is None else name, dir_fd=self.fd)
+		except OSError:
+			pass
+
+def own_file_opener(folder, path, flags):
+	# for open(path, 'w', opener=...), with folder a WorkFolder that path is in, or None: the file is always new, in
+	# place of whatever has its name
+	dir_fd = None if folder is None else folder.fd
+	name = path if dir_fd is None else os.path.basename(path)
+	flags |= os.O_EXCL
+	try:
+		try:
+			return os.open(name, flags, 0o666, dir_fd=dir_fd)
+		except FileExistsError:
+			os.unlink(name, dir_fd=dir_fd)
+			return os.open(name, flags, 0o666, dir_fd=dir_fd)
+	except OSError as e:
+		# the whole path in the error text, not the name in the folder
+		e.filename = path
+		raise
 
 # A single read()/write() may transfer less than asked: Linux caps one call at
 # this many bytes (MAX_RW_COUNT, 2 GiB - 4 KiB) and macOS rejects anything over
@@ -402,11 +475,11 @@ def read_chunk(f, chunk, offset, file_name, file_size):
 			raise OSError(f"{file_name}: read hit end of file after {offset + got} of {file_size} bytes")
 		got += n
 
-def create_file(file_name, file_content, file_size, quiet=False, block_size=None, stamp=None, seal=None):
+def create_file(file_name, file_content, file_size, quiet=False, block_size=None, stamp=None, seal=None, folder=None):
 	# with block_size, each chunk is a view into file_content, a chunk pool (file_chunks()); stamp(chunk, offset)
 	# marks each chunk for -u in place and then seal(chunk, offset) adds it to the --verify CRC, just before it is written
 	try:
-		with open(file_name, "wb", buffering=0) as f:
+		with open(file_name, "wb", buffering=0, opener=functools.partial(own_file_opener, folder)) as f:
 			disable_os_cache(f.fileno())
 			chunks = file_chunks(file_content, file_size, block_size, stamped=stamp is not None)
 			start_write_time = time.perf_counter()
@@ -523,18 +596,11 @@ def meta_file(phase, file_name, quiet=False):
 		worker_log(f'{phase} {file_name}: {e}', level='error', quiet=quiet)
 		return None, f'{type(e).__name__}: {e}'
 
-def remove_meta_leftovers(meta_dir):
+def remove_meta_leftovers(folder):
 	# untimed: files an interrupted run left behind would make O_EXCL creates fail
-	try:
-		names = os.listdir(meta_dir)
-	except OSError:
-		return
-	for name in names:
+	for name in folder.names():
 		if name.startswith('meta_'):
-			try:
-				os.unlink(os.path.join(meta_dir, name))
-			except OSError:
-				pass
+			folder.remove(name)
 
 def remove_meta_dir(meta_dir):
 	# the counter dir above it was made for the meta dir; rmdir leaves it alone if it still holds files
@@ -698,11 +764,13 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 	if is_meta:
 		work_dir = meta_dir_path(directory, counter)
 		file_path = functools.partial(meta_file_path, directory, counter)
-		if mode == 'meta_create':
-			os.makedirs(work_dir, exist_ok=True)
-			remove_meta_leftovers(work_dir)
 	else:
 		work_dir, file_path = data_paths(directory, counter, mode, simultaneous_run_id)
+	folder = None
+	if writes or mode in ('index', 'meta_create'):
+		folder = WorkFolder(directory, work_dir, make=True)
+		if is_meta:
+			remove_meta_leftovers(folder)
 	if time.perf_counter() > thread_start_time:
 		worker_log(f'Worker {counter} started late, expected start time {thread_start_time}, actual start time {time.perf_counter()}', level='error', quiet=quiet)
 		if late_starts is not None:
@@ -721,8 +789,6 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 	phase = mode[len('meta_'):] if is_meta else None
 	# wait until thread_start_time
 	wait_for_barrier(thread_start_time)
-	if not is_meta:
-		os.makedirs(work_dir, exist_ok=True)
 	reportInterval = max(file_count // 10,1)
 	for i in range(file_count):
 		# print a digit every 10% of the files
@@ -730,7 +796,7 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 				# stderr when stdout carries the JSON summary
 				print(f'\r{i//reportInterval}',end='',flush=True,file=sys.stderr if progress_to_stderr else None)
 		file_name = file_path(i, file_count)
-		write_file = functools.partial(content.write, index=i, quiet=quiet) if writes else None
+		write_file = functools.partial(content.write, index=i, quiet=quiet, folder=folder) if writes else None
 		file_index = i + 1
 		attempt = time.perf_counter() if local_timeline is not None else None
 		if mode == 'comprehensive':
@@ -788,6 +854,8 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 		if verbose:
 			log_op(file_index, file_name, f"{OP_VERBS[op]}\t{format_op(op_duration)}")
 	ended = time.perf_counter() - thread_start_time
+	if folder is not None:
+		folder.close()
 	if mode == 'meta_unlink':
 		remove_meta_dir(work_dir)
 	log(f'Worker {counter} finished.')
@@ -938,14 +1006,10 @@ def note_worker_run(process_count):
 	global largest_worker_run
 	largest_worker_run = max(largest_worker_run, process_count)
 
-def run_file_names(work_dir, file_count):
-	# what is in a plain worker's directory of a run of file_count files: temp_<i>.bin, and the one that a stopped
+def run_file_names(folder, file_count):
+	# what a plain worker's folder has of a run of file_count files: temp_<i>.bin, and the one that a stopped
 	# comprehensive or index pass was at, temp_<i>.bin.moved or the folder temp_<i>.bin.index
-	try:
-		names = os.listdir(work_dir)
-	except OSError:
-		return []
-	matches = [re.fullmatch(r'temp_([0-9]+)\.bin(\.moved|\.index)?', name) for name in names]
+	matches = [re.fullmatch(r'temp_([0-9]+)\.bin(\.moved|\.index)?', name) for name in folder.names()]
 	return [match.group() for match in matches
 		if match and len(match.group(1)) == len(str(file_count)) and 1 <= int(match.group(1)) <= file_count]
 
@@ -953,13 +1017,10 @@ def cleanup_worker_files(directories, process_count, file_count):
 	# remove only the run's files, then their worker dirs if now empty
 	for directory, counter_name in worker_dirs(directories, process_count):
 		work_dir = os.path.join(directory, counter_name)
-		for name in run_file_names(work_dir, file_count):
-			remove = os.rmdir if name.endswith('.index') else os.remove
-			try:
-				remove(os.path.join(work_dir, name))
-			except OSError:
-				pass
 		try:
+			with WorkFolder(directory, work_dir) as folder:
+				for name in run_file_names(folder, file_count):
+					folder.remove(name, os.rmdir if name.endswith('.index') else os.remove)
 			os.rmdir(work_dir)
 		except OSError:
 			pass
@@ -967,7 +1028,11 @@ def cleanup_worker_files(directories, process_count, file_count):
 def cleanup_meta_dirs(directories, process_count):
 	for directory, counter_name in worker_dirs(directories, process_count):
 		meta_dir = meta_dir_path(directory, counter_name)
-		remove_meta_leftovers(meta_dir)
+		try:
+			with WorkFolder(directory, meta_dir) as folder:
+				remove_meta_leftovers(folder)
+		except OSError:
+			pass
 		remove_meta_dir(meta_dir)
 		try:
 			os.rmdir(os.path.join(directory, counter_name))
@@ -979,7 +1044,12 @@ def leftover_hint(directories, worker_count, file_count):
 	count = total = 0
 	for directory, counter_name in worker_dirs(directories, worker_count):
 		work_dir = os.path.join(directory, counter_name)
-		for name in run_file_names(work_dir, file_count):
+		try:
+			with WorkFolder(directory, work_dir) as folder:
+				names = run_file_names(folder, file_count)
+		except OSError:
+			continue
+		for name in names:
 			try:
 				st = os.stat(os.path.join(work_dir, name))
 			except OSError:
@@ -1031,15 +1101,15 @@ def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zero
 	# the others as they are: a plain worker's, or with run_id a simultaneous run's read files
 	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify)
 	work_dir, file_path = data_paths(directory, counter, 'read', run_id)
-	os.makedirs(work_dir, exist_ok=True)
 	failures = []
-	for i in range(file_count):
-		file_name = file_path(i, file_count)
-		if existing_size(file_name) == file_size:
-			continue
-		op_result = content.write(file_name, i, quiet=quiet)
-		if op_result[0] is None:
-			failures.append(str(op_result[1]))
+	with WorkFolder(directory, work_dir, make=True) as folder:
+		for i in range(file_count):
+			file_name = file_path(i, file_count)
+			if existing_size(file_name) == file_size:
+				continue
+			op_result = content.write(file_name, i, quiet=quiet, folder=folder)
+			if op_result[0] is None:
+				failures.append(str(op_result[1]))
 	# handed over once, after the last file, like the plain workers' results: the parent counts every file of a
 	# worker that dies before this as failed, so none is counted twice
 	if errors is not None and failures:
@@ -1480,12 +1550,13 @@ def write_timeline(timeline_passes):
 					'' if duration is None else '%.6f' % duration, error])
 	return write
 
-def write_report_file(path, write_content, tl, report_errors, newline=None):
+def write_report_file(path, write_content, tl, report_errors, newline=None, opener=None):
+	# the files in -d are made new (own_file_opener()); --json's PATH is the user's, and opened as it is
 	try:
 		# csv writes its own line endings, so it needs newline='' to avoid \r\r\n on Windows. An error text can carry
 		# the undecodable bytes of a directory name (-d $'/scratch/\xff', surrogate escapes), which strict UTF-8
 		# would refuse, losing the file: they are written as \udcff, as the JSON's escapes write them
-		with open(path, "w", newline=newline, encoding="utf-8", errors="backslashreplace") as f:
+		with open(path, "w", newline=newline, encoding="utf-8", errors="backslashreplace", opener=opener) as f:
 			write_content(f)
 	except (OSError, ValueError) as e:
 		message = f"Could not write {path}: {e}"
@@ -1931,6 +2002,7 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 	writes_timeline = timeline_passes is not None and bool(keys)
 	if writes_reports or writes_timeline:
 		report_base = os.path.join(primary_directory, report_base_name(modes, directories, file_size, file_count, process_count, tl.currentDateTime))
+	new_file = functools.partial(own_file_opener, None)
 	report = list(start_notes)
 	short_reports = []
 	threshold_to_report_anomaly = options.threshold_to_report_anomaly
@@ -1972,14 +2044,14 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 			# columns can differ in length (uneven simultaneous splits, failed ops), so pad short ones with blank cells
 			for row in itertools.zip_longest(*(record['times'] for record in keys.values()), fillvalue=''):
 				f.write(','.join(map(str,row)) + '\n')
-		if write_report_file(csv_file_name, write_csv, tl, report_errors):
+		if write_report_file(csv_file_name, write_csv, tl, report_errors, opener=new_file):
 			tl.teeprint(f"\nResults written to {csv_file_name}")
 		report_file_name = report_base + REPORT_SUFFIXES[1]
-		if write_report_file(report_file_name, lambda f: f.write('\n'.join(report)), tl, report_errors):
+		if write_report_file(report_file_name, lambda f: f.write('\n'.join(report)), tl, report_errors, opener=new_file):
 			tl.teeprint(f"Report written to {report_file_name}")
 	if writes_timeline:
 		ops_file_name = report_base + REPORT_SUFFIXES[2]
-		if write_report_file(ops_file_name, write_timeline(timeline_passes), tl, report_errors, newline=''):
+		if write_report_file(ops_file_name, write_timeline(timeline_passes), tl, report_errors, newline='', opener=new_file):
 			tl.teeprint(f"Timeline written to {ops_file_name}")
 	if writes_reports:
 		print(f"Log file: {tl.logFileName}")
