@@ -44,6 +44,8 @@ def somebody_elses_link(iotest_mod, monkeypatch):
     """Makes a link that neither the user who runs iotest nor root made: root gives it away, and anybody else's run takes
     it for another user's (its workers too when they are forked, so these tests are marked patches_workers)."""
     def _make(link, target):
+        # these tests may run under sudo themselves
+        monkeypatch.delenv("SUDO_UID", raising=False)
         link.symlink_to(target)
         if os.geteuid() == 0:
             os.lchown(str(link), 65534, 65534)
@@ -260,17 +262,16 @@ def test_under_sudo_the_link_of_its_caller_is_followed(iotest_mod, work_dir, awa
         os.lchown(str(link), 65534, 65534)
     owner = os.lstat(str(link)).st_uid
 
-    def runs(as_uid, sudo_uid):
-        monkeypatch.setattr(iotest_mod.os, "geteuid", lambda: as_uid)
-        monkeypatch.setenv("SUDO_UID", sudo_uid)
-
-    runs(0, str(owner))
-    with iotest_mod.WorkFolder(str(work_dir), str(link)) as folder:
-        assert "temp_1.bin" in folder.names()
-    # nobody else's, not when it is no number, and not when sudo runs iotest as another user than root
-    for as_uid, sudo_uid in ((0, str(owner + 1)), (0, ""), (0, f"{owner}x"), (0, f"-{owner}"), (owner + 1, str(owner))):
-        runs(as_uid, sudo_uid)
-        assert f"is not followed when uid {as_uid} runs iotest." in why_refused(iotest_mod, work_dir, link)
+    # as root, and as another user (sudo -u)
+    for as_uid in (0, owner + 1):
+        monkeypatch.setattr(iotest_mod.os, "geteuid", lambda uid=as_uid: uid)
+        monkeypatch.setenv("SUDO_UID", str(owner))
+        with iotest_mod.WorkFolder(str(work_dir), str(link)) as folder:
+            assert "temp_1.bin" in folder.names()
+        # nobody else's, and not when it is no number
+        for sudo_uid in (str(owner + 1), "", f"{owner}x", f"-{owner}"):
+            monkeypatch.setenv("SUDO_UID", sudo_uid)
+            assert f"is not followed when uid {as_uid} runs iotest." in why_refused(iotest_mod, work_dir, link)
 
 
 @pytest.mark.usefixtures("how_a_link_is_looked_at")

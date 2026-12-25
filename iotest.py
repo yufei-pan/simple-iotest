@@ -377,7 +377,7 @@ def link_makers():
 	# caller's, which sudo itself puts into SUDO_UID
 	uids = {0, os.geteuid()}
 	caller = os.environ.get('SUDO_UID', '')
-	if os.geteuid() == 0 and re.fullmatch('[0-9]+', caller):
+	if re.fullmatch('[0-9]+', caller):
 		uids.add(int(caller))
 	return uids
 
