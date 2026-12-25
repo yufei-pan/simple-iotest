@@ -82,7 +82,7 @@ dev = [
 Run:
 
 ```bash
-cd /mnt/klein/work/cas/simple-iotest && uv sync --group dev
+cd <cas>/simple-iotest && uv sync --group dev
 ```
 
 Expected: succeeds; `pytest` available via `uv run pytest`.
@@ -937,7 +937,7 @@ EOF
 Run:
 
 ```bash
-cd /mnt/klein/work/cas/simple-iotest && uv run pytest tests/ -v
+cd <cas>/simple-iotest && uv run pytest tests/ -v
 ```
 
 Expected: all tests PASS. Confirm no files appear under `/var/log/` from this run (suite uses tmp / `-nl`).
