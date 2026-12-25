@@ -370,8 +370,8 @@ class WorkFolder:
 	# error. The operations that a pass times go by path, as a program's do, once its worker has opened the folder.
 	# Windows has no such calls: there everything goes by path
 	by_descriptor = os.open in os.supports_dir_fd
-	# O_PATH (Linux) needs no permission to list a folder, which a shared scratch directory may not give
-	flags = getattr(os, 'O_PATH', os.O_RDONLY) | getattr(os, 'O_DIRECTORY', 0)
+	# O_PATH (Linux) and O_SEARCH (macOS) need no permission to list a folder, which a shared scratch directory may not give
+	flags = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', os.O_RDONLY)) | getattr(os, 'O_DIRECTORY', 0)
 
 	def __init__(self, directory, work_dir, make=False):
 		self.path = work_dir
@@ -408,21 +408,25 @@ class WorkFolder:
 		try:
 			return os.open(name, self.flags | os.O_NOFOLLOW, dir_fd=self.fd)
 		except OSError as e:
-			# a link, or no folder at all. The link itself is held open, so the one that is followed is the one whose owner
-			# was looked at. Without O_PATH (macOS) that cannot be done, and every link is an error
-			if e.errno not in (errno.ENOTDIR, errno.ELOOP) or not hasattr(os, 'O_PATH'):
+			if e.errno not in (errno.ENOTDIR, errno.ELOOP) or not stat.S_ISLNK(os.lstat(name, dir_fd=self.fd).st_mode):
 				raise
-			link = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=self.fd)
-			try:
-				st = os.fstat(link)
-				if not stat.S_ISLNK(st.st_mode):
-					raise
-				# a second name could be anybody's, where hard links to others' files are allowed
-				if st.st_uid not in (0, os.geteuid()) or st.st_nlink > 1:
-					raise OSError(errno.ELOOP, 'a link that neither you nor root made is not followed') from None
-				return os.open(os.readlink('', dir_fd=link), self.flags, dir_fd=self.fd)
-			finally:
-				os.close(link)
+		# a link. It is held open itself, so the one that is followed is the one whose owner was looked at. Without O_PATH
+		# (macOS) that cannot be done
+		if not hasattr(os, 'O_PATH'):
+			raise OSError(errno.ELOOP, f'{name} is a link, which is followed on Linux only. Give its target with -d instead')
+		link = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=self.fd)
+		try:
+			st = os.fstat(link)
+			if st.st_uid not in (0, os.geteuid()):
+				# under sudo its caller's (SUDO_UID) neither: a sudo rule may allow this one command only
+				raise OSError(errno.ELOOP, f'{name} is a link that belongs to uid {st.st_uid} and is not followed when uid {os.geteuid()} '
+					f'runs iotest. If it is yours, run chown -h {os.geteuid()} on it, or give its target with -d instead')
+			if st.st_nlink > 1:
+				# the second name could be anybody's, where hard links to others' files are allowed
+				raise OSError(errno.ELOOP, f'{name} is a link with a second name, which is not followed. Give its target with -d instead')
+			return os.open(os.readlink('', dir_fd=link), self.flags, dir_fd=self.fd)
+		finally:
+			os.close(link)
 
 	def close(self):
 		if self.fd is not None:
@@ -2284,11 +2288,12 @@ def fewest_workers(run, counts, most):
 	# return for it. The next attempt goes where that points: in proportion, rounded up, since a worker too few misses
 	# the target, but with every target reached at least halfway down to the most workers that missed: storage that a few
 	# workers fill is no slower with fewer, and in proportion the count would crawl down to them or stop above. The search
-	# ends close to the targets, when it points to counts already tried, or at the attempt limit
+	# ends close to the targets, when it points to counts already tried or ran with them again, or at the attempt limit
 	tried, missed, best, fewest, close = [], {}, None, None, False
 	for attempt in range(1, MAX_TUNING_ATTEMPTS + 1):
-		tried.append(counts)
 		counts, reached, setting = run(attempt, counts)
+		# the counts that ran: those asked for before a memory cut may still come about with another split
+		again = counts in tried
 		tried.append(counts)
 		total = sum(counts.values())
 		met = min(reached.values()) >= 1
@@ -2313,7 +2318,7 @@ def fewest_workers(run, counts, most):
 			# more than there are: all there are, between two roles in the ratio they asked for
 			shares = estimate_simultaneous_split(most, *counts.values()) if len(counts) == 2 else (most,)
 			counts = dict(zip(counts, shares))
-		if counts in tried:
+		if again or counts in tried:
 			break
 	return best, close
 

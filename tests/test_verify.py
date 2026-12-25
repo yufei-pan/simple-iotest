@@ -126,11 +126,13 @@ def test_a_verified_random_pass_has_its_files_whatever_was_there(run_main, iotes
     assert len(result["outResults"]["random_read"]) == 6
 
 
-def test_a_random_pass_after_a_verified_read_has_its_files(run_main, work_dir):
-    # the read reports what is not there and writes nothing; the pass after it needs the files all the same
+@pytest.mark.patches_workers
+def test_a_random_pass_after_a_verified_read_has_its_files(run_main, iotest_mod, monkeypatch):
+    # the read reports what is not there and writes nothing; the pass after it needs the files all the same. It only reads here
+    monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: 0)
     result = run_main(["read", "random"], process_count=2, file_count=4, verify=True)
     assert {key: len(errors) for key, errors in result["failedOps"].items() if errors} == {"read": 8}
-    assert sum(len(times) for key, times in result["outResults"].items() if key.startswith("random_")) == 8
+    assert len(result["outResults"]["random_read"]) == 8
 
 
 @pytest.mark.patches_workers

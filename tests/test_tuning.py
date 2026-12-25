@@ -401,12 +401,17 @@ def test_simul_tuning_goes_on_from_the_split_the_run_used(iotest_mod, work_dir, 
     assert final_setting(finalized) == (2, 1)
 
 
-@pytest.mark.parametrize("role,setting", [("write", (10, 4)), ("read", (10, 6))])
-def test_simul_tuning_shares_out_the_workers_that_a_memory_cut_left(iotest_mod, work_dir, rec_tl, monkeypatch, role, setting):
-    # -pc 36, memory for 10, and 4 workers of the role reach its target: the split moves within the 10 that run
-    finalized = _stub_simul(iotest_mod, monkeypatch, lambda result, r: 10 * result["mode_process_counts"][r], process_count=10)
-    targets = {"write": None, "read": None, role: 39}
-    _call_simul(iotest_mod, work_dir, rec_tl, targets["write"], targets["read"], process_count=36)
+@pytest.mark.parametrize("role,process_count,memory_for,needed,setting", [
+    ("write", 36, 10, 4, (10, 4)), ("read", 36, 10, 4, (10, 6)),
+    # it is asked for the 8 readers it needs, half of the 16, and gets 8 writers and a reader
+    ("read", 16, 9, 8, (9, 1)),
+])
+def test_simul_tuning_shares_out_the_workers_that_a_memory_cut_left(iotest_mod, work_dir, rec_tl, monkeypatch, role, process_count,
+                                                                    memory_for, needed, setting):
+    # `needed` workers of the role reach its target: the split moves within those that there is memory for
+    finalized = _stub_simul(iotest_mod, monkeypatch, lambda result, r: 10 * result["mode_process_counts"][r], process_count=memory_for)
+    targets = {"write": None, "read": None, role: 10 * needed - 1}
+    _call_simul(iotest_mod, work_dir, rec_tl, targets["write"], targets["read"], process_count=process_count)
     assert final_setting(finalized) == setting
 
 

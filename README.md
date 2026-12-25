@@ -83,14 +83,14 @@ iotest -fs 50m -fc 20 -pc 8 -d /tmp/iotest simultaneous
 ### Test files
 Each worker keeps its files in a directory of its own, named by its number padded to 4 digits whatever the process count: `<directory>/0000/temp_<i>.bin`, `<directory>/0001/temp_<i>.bin`, ... (`<i>` is padded to the width of `-fc`). With several `-d` directories, worker `n` uses directory `n` modulo their count. So runs at different process counts share files: a `-pc 9` read reads the files a `-pc 12` write left in `0000` to `0008`, and `-cl` and the leftover hint cover only the workers the run used. `meta` uses `<directory>/0000/meta/` and so on, and `simultaneous` uses `<directory>/.iotest_simul_<datetime>/worker_0000/` and so on.
 
-iotest writes test files and result files as files of their own: where a link or a pipe has the name of one, it puts a new file in its place. On Linux a worker's directory may be a link made by root or by the user who runs iotest, for example to have the workers on several disks (several `-d` do that too). Any other link there is refused: that worker's operations fail. `-d` itself and the `--json` path may be any link.
+On Linux and macOS iotest writes test files and result files as files of their own: where a link or a pipe has the name of one, it puts a new file in its place. On Linux a worker's directory may be a link that root or the user who runs iotest made (under `sudo` that user is root), for example to have the workers on several disks (several `-d` do that too). Any other link there is refused, and on macOS every link: that worker's operations fail, and the error says what to do. `-d` itself and the `--json` path may be any link.
 
 Upgrading from 3.69 or earlier: worker directories used to be padded to the width of the process count (`0`, `1`, ... or `00`, `01`, ...). Test files left in those directories are not reused (a `read` run writes its files anew in `0000`, ...) and not removed by `-cl`: delete them by hand.
 
 ### Stopping a run
-Ctrl+C, SIGTERM (`kill`, `timeout`, a job scheduler) and SIGHUP end a run's processes, remove the files of `simultaneous`, and then delete the test files (`-cl`) or say how many are left (without those of `meta`, which the next `meta` run removes). Under `nohup` SIGHUP is ignored.
+Ctrl+C, SIGTERM (`kill`, `timeout`, a job scheduler) and SIGHUP end a run's processes, remove the files of `simultaneous`, and then delete the test files (`-cl`) or say how many are left (without those of `meta`, which a later `meta` run with the same `-d` and `-pc` removes). Under `nohup` SIGHUP is ignored.
 
-SIGKILL leaves the files where they are. The hints at the end of a later run count the test files of the workers it used, and name every `.iotest_simul_<datetime>` directory in `-d`, which iotest does not delete, as that run may still be going on another host. The killed run's processes end with it; before Python 3.8 its workers finish their pass first, and its `Manager` process stays and has to be killed too.
+SIGKILL leaves the files where they are. A later `read` or `write` run with the same `-d`, `-fc` and `-pc` counts the test files in the hint at its end, and every run names each `.iotest_simul_<datetime>` directory that it finds in `-d`, which iotest does not delete, as that run may still be going on another host. The killed run's processes end with it; before Python 3.8 its workers finish their pass first, and its `Manager` process stays and has to be killed too.
 
 ### Measurement notes
 - Call and sync: the `call` figures are over the time spent inside the operations. The `sync` figures are over the wall time from the pass's common start until its last worker (in `simultaneous`, the role's last worker) is done with its last file; what a worker does after that is not counted.
@@ -206,12 +206,12 @@ options:
 
 ## Upgrading to 3.73.0 from 3.72.0
 
-Nothing needs doing: the options, test files, CSV columns, JSON fields and timeline are unchanged. Some figures of older versions were wrong, though. Of kept results, throw away:
+The options, test files, CSV columns, JSON fields and timeline are unchanged; what behaves differently is listed below the table. Some figures of older versions were wrong. Of kept results, throw away:
 
 | Figures | When | How far off | Since |
 |---|---|---|---|
 | `read` of `simultaneous`: sync bandwidth, IOPS and `IO time %` | its readers were done before its writers | too low by the ratio of the two times, however large: a tenth of the true figure when the writers took ten times as long | 3.66.0 |
-| `read`, `random_read` and `random_write` (`random` before 3.70.0): the same three | the run had to write files first: a new directory, another `-fs`, a larger `-pc` or `-fc` than the write before it (or an `-fc` with another number of digits), or `read` after `comprehensive` | too low, with no limit: the writes counted as part of the pass (4 to 28 times on two disks) | every version |
+| `read`, `random_read` and `random_write` (`random` before 3.70.0): the same three | the run had to write files first: a new directory, another `-fs`, a larger `-pc` or `-fc` than the write before it (or one with another number of digits: `-fc`, and `-pc` before 3.70.0), or `read` or `random` after `comprehensive` | too low, with no limit: the writes counted as part of the pass (4 to 28 times on two disks) | every version |
 | every mode's sync figures | passes that take well under a second | too low: the workers' exit counted, on an idle machine about 3 ms a pass with 4 processes and 30 ms with the default 36, more on a busy one. `meta` with the default 50 files came out 3 to 25 times too low | every version (`meta`: 3.70.0) |
 
 Reads can also have come from memory, and still can, on NFS, SMB, ZFS before OpenZFS 2.4 and FUSE filesystems (mergerfs among them): on Linux iotest now says so.
@@ -219,10 +219,10 @@ Reads can also have come from memory, and still can, on NFS, SMB, ZFS before Ope
 What else changes:
 - `read` and `random` write what is missing in a layout pass before the timed one, and skip the timed pass when that fails (result key `layout`, exit 1).
 - `--verify` with a `read` pass that comes first reports a file that is missing or of another size as a failed read (exit 1). 3.70.0 to 3.72.0 wrote a new one, read that and exited 0, so their exit 0 does not say that every file was still there.
-- `-wtpt`/`-rtpt` end on a setting that reached the target, the one with the fewest workers. 3.72.0 often exited 1 ("Overshot", "exceeded maximum attempts") where a setting had reached it, took the wrong count for two targets, and failed on two write passes (`w r w`).
+- `-wtpt`/`-rtpt` end on a setting that reached the target whenever an attempt did. 3.72.0 often exited 1 ("Overshot", "exceeded maximum attempts") where a setting had reached it, took the wrong count for two targets, and failed on two write passes (`w r w`).
 - SIGTERM and SIGHUP end the whole run, and `-cl` and the hint about the files left work also when a run fails or is stopped ([Stopping a run](#stopping-a-run)). 3.72.0's workers went on without their main process, and its manager process stayed for good.
-- `-ts` below one file per worker makes the files smaller, or, when `-fs` is given, starts fewer processes (`-ts 100m` wrote 1.05 GiB). `simultaneous` exits 2 when only one fits. To read or `--verify` the files of such an older run, give the `-fs`, `-fc` and `-pc` that it printed.
-- A worker's directory that is a link of another user is refused ([Test files](#test-files)).
+- `-ts` below one file per worker makes the files smaller or, with `-fs` given, starts fewer processes (`-ts 100m` wrote 1.05 GiB); with `-fs` and `-pc` both given the run says what it takes. `simultaneous` exits 2 when only one process fits. To read or `--verify` the files of such an older run, give the `-fs`, `-fc` and `-pc` that it printed.
+- A worker's directory that is a link is refused unless root or the user who runs iotest made it, and on macOS always ([Test files](#test-files)).
 - The log and the messages name only the host and port of `-addr`.
 - For code that imports iotest: the worker, layout and tuner functions changed (`worker()` no longer writes files it does not find), and `totalTime` has no entry for a pass whose workers all died.
 

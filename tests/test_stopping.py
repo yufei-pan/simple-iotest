@@ -205,11 +205,17 @@ def test_a_stopped_tuning_run_leaves_nothing(started_run, tmp_path, mode):
 @posix_only
 @pytest.mark.patches_workers
 def test_a_stop_that_came_while_a_process_was_forked_is_not_lost(run_main, iotest_mod, work_dir, monkeypatch):
-    # Python drops the exception there: the run ends once the pass's processes are started, and they do nothing
+    # Python drops the exception there: the run ends once the pass's processes are started, and they do nothing. They
+    # inherit that the run ignores SIGTERM by then, so to be ended by it is not enough
     monkeypatch.setattr(iotest_mod, "stopped_by", signal.SIGTERM)
-    monkeypatch.setattr(iotest_mod, "worker", lambda *args: (work_dir / "0000" / "done").write_text(""))
-    with pytest.raises(SystemExit) as stopped:
-        run_main(["write"], process_count=2)
+    # what the first processes of the run do
+    monkeypatch.setattr(iotest_mod, "benchmarkGenSpeed", lambda *args: (work_dir / "done").write_text(""))
+    before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            run_main(["write"], process_count=2)
+    finally:
+        signal.signal(signal.SIGTERM, before)
     assert stopped.value.code == 143
     assert list(work_dir.iterdir()) == []
 
@@ -348,8 +354,9 @@ def test_a_run_stopped_at_the_memory_warning_deletes_nothing(iotest_mod, run_mai
 
 
 @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(143)])
-@pytest.mark.parametrize("clean_up,mode", [("cleanup_worker_files", "write"), ("cleanup_simultaneous_tree", "simultaneous")])
-def test_a_stop_while_files_are_deleted_comes_after_it(run_main, iotest_mod, work_dir, monkeypatch, clean_up, mode, stop):
+@pytest.mark.parametrize("clean_up,mode,process_count", [("cleanup_worker_files", "write", 1), ("cleanup_simultaneous_tree", "simultaneous", 2)])
+@pytest.mark.parametrize("tuning", [False, True])
+def test_a_stop_while_files_are_deleted_comes_after_it(iotest_mod, work_dir, rec_tl, monkeypatch, clean_up, mode, process_count, tuning, stop):
     real, calls = getattr(iotest_mod, clean_up), []
 
     def stopped_once(*args):
@@ -359,8 +366,13 @@ def test_a_stop_while_files_are_deleted_comes_after_it(run_main, iotest_mod, wor
         real(*args)
 
     monkeypatch.setattr(iotest_mod, clean_up, stopped_once)
+    options = iotest_mod.RunOptions(file_size=1024, file_count=2, process_count=process_count, directories=str(work_dir), modes=[mode],
+        zeros=True, no_report=True, benchmark_time=1, cleanup=True)
     with pytest.raises(type(stop)):
-        run_main([mode], process_count=2, file_count=2, cleanup=True)
+        if tuning:
+            iotest_mod.tune_for_targets(options, rec_tl, 1, None)
+        else:
+            iotest_mod.run_iotest(options, tl=rec_tl)
     assert len(calls) >= 2
     assert list(work_dir.iterdir()) == []
 

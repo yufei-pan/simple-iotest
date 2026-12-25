@@ -201,20 +201,56 @@ def test_leftovers_are_removed_from_the_run_s_own_folders_only(iotest_mod, work_
     assert iotest_mod.leftover_hint([str(work_dir)], 3, 2) is None
 
 
-@needs_o_path
-@pytest.mark.patches_workers
-@pytest.mark.parametrize("names", [1, 2])
-def test_a_link_that_is_refused_says_why(iotest_mod, work_dir, away, somebody_elses_link, names):
-    # one of the user's own that has a second name may have got it from anybody
-    link = work_dir / "0000"
-    if names == 1:
-        somebody_elses_link(link, away)
-    else:
-        (work_dir / "mine").symlink_to(away)
-        os.link(str(work_dir / "mine"), str(link), follow_symlinks=False)
-    with pytest.raises(OSError, match="a link that neither you nor root made is not followed") as refused:
+def why_refused(iotest_mod, work_dir, link):
+    with pytest.raises(OSError) as refused:
         iotest_mod.WorkFolder(str(work_dir), str(link))
     assert refused.value.filename == str(link)
+    # the way out that always works
+    assert refused.value.strerror.endswith("ive its target with -d instead")
+    return refused.value.strerror
+
+
+@needs_o_path
+@pytest.mark.patches_workers
+def test_a_refused_link_says_whose_it_is_and_what_to_do(iotest_mod, work_dir, away, somebody_elses_link):
+    # it may well be the user's own, when iotest runs under sudo
+    link = work_dir / "0000"
+    somebody_elses_link(link, away)
+    runs_as = iotest_mod.os.geteuid()
+    said = why_refused(iotest_mod, work_dir, link)
+    assert said.startswith(f"0000 is a link that belongs to uid {os.lstat(str(link)).st_uid} and is not followed when uid {runs_as} runs iotest.")
+    assert f"If it is yours, run chown -h {runs_as} on it, or " in said
+
+
+@needs_o_path
+def test_a_link_with_a_second_name_is_refused(iotest_mod, work_dir, away):
+    # one of the user's own may have got it from anybody
+    link = work_dir / "0000"
+    (work_dir / "mine").symlink_to(away)
+    os.link(str(work_dir / "mine"), str(link), follow_symlinks=False)
+    assert why_refused(iotest_mod, work_dir, link).startswith("0000 is a link with a second name, which is not followed.")
+
+
+def test_without_o_path_every_link_is_refused(iotest_mod, work_dir, away, monkeypatch):
+    # macOS, or as if it were
+    monkeypatch.delattr(os, "O_PATH", raising=False)
+    monkeypatch.setattr(iotest_mod.WorkFolder, "flags", getattr(os, "O_SEARCH", os.O_RDONLY) | os.O_DIRECTORY)
+    link = work_dir / "0000"
+    link.symlink_to(away)
+    assert why_refused(iotest_mod, work_dir, link).startswith("0000 is a link, which is followed on Linux only.")
+    # what is no folder at all is no link either
+    (work_dir / "0001").write_text("")
+    with pytest.raises(NotADirectoryError):
+        iotest_mod.WorkFolder(str(work_dir), str(work_dir / "0001"))
+
+
+@needs_o_path
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() != 0, reason="only root makes a link of root's")
+def test_a_link_of_roots_is_followed_whoever_runs_iotest(iotest_mod, work_dir, away, monkeypatch):
+    (work_dir / "0000").symlink_to(away)
+    monkeypatch.setattr(iotest_mod.os, "geteuid", lambda: 65534)
+    with iotest_mod.WorkFolder(str(work_dir), str(work_dir / "0000")) as folder:
+        assert "temp_1.bin" in folder.names()
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hard link", "pipe"])
@@ -252,7 +288,7 @@ def test_the_directory_itself_may_be_a_link(run_main, iotest_mod, tmp_path):
     assert len(list((tmp_path / "real").rglob("temp_1.bin"))) == 2
 
 
-@needs_o_path
+@pytest.mark.skipif(not hasattr(os, "O_PATH") and not hasattr(os, "O_SEARCH"), reason="no way to open a folder that cannot be listed")
 def test_a_directory_that_may_be_written_but_not_listed_will_do():
     # a shared scratch directory. Root may list any, so there the run is another user's
     def become():
@@ -274,8 +310,8 @@ def test_a_directory_that_may_be_written_but_not_listed_will_do():
         shared.chmod(0o333)
         proc = run([str(MODULE), "-fs", "1k", "-fc", "1", "-pc", "2", "-d", str(shared), "-nl", "-nr", "-z", "-bt", "1",
                     "-cl", "write", "read", "s"])
-        assert proc.returncode == 0, proc.stdout + proc.stderr
         shared.chmod(0o755)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
         assert list(shared.iterdir()) == []
     finally:
         shutil.rmtree(str(shared))
