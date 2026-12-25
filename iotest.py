@@ -408,35 +408,37 @@ OWN_FILE_FLAGS = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
 
 def own_file_opener(folder, path, flags):
 	# for open(path, 'w', opener=...), with folder a WorkFolder that path is in, or None. A file that is there is emptied
-	# and written again, as open() does, so a rewrite costs what it always did
+	# and written again, as open() does. It runs once a file inside the timed pass, so it asks the system for no more
+	# than it needs: the sync figures of small files show it
 	dir_fd = None if folder is None else folder.fd
-	name = path if dir_fd is None else os.path.basename(path)
+	name = path if dir_fd is None else path.rpartition(os.sep)[2]
 	flags = flags & ~os.O_TRUNC | OWN_FILE_FLAGS
-	def open_it(flags):
-		fd = os.open(name, flags, 0o666, dir_fd=dir_fd)
-		if os.name == 'posix':
-			os.set_blocking(fd, True)
-		return fd
+	fd = None
 	try:
 		try:
-			fd = open_it(flags)
+			fd = os.open(name, flags, 0o666, dir_fd=dir_fd)
 		except OSError as e:
 			# a link, or a pipe
 			if e.errno not in (errno.ELOOP, errno.ENXIO):
 				raise
-		else:
+		if fd is not None:
 			found = os.fstat(fd)
 			if stat.S_ISREG(found.st_mode) and found.st_nlink <= 1:
 				if found.st_size:
 					os.ftruncate(fd, 0)
-				return fd
-			os.close(fd)
-		os.unlink(name, dir_fd=dir_fd)
-		return open_it(flags | os.O_EXCL)
+			else:
+				os.close(fd)
+				fd = None
+		if fd is None:
+			os.unlink(name, dir_fd=dir_fd)
+			fd = os.open(name, flags | os.O_EXCL, 0o666, dir_fd=dir_fd)
 	except OSError as e:
 		# the whole path in the error text, not the name in the folder
 		e.filename = path
 		raise
+	if OWN_FILE_FLAGS:
+		os.set_blocking(fd, True)
+	return fd
 
 # A single read()/write() may transfer less than asked: Linux caps one call at
 # this many bytes (MAX_RW_COUNT, 2 GiB - 4 KiB) and macOS rejects anything over
