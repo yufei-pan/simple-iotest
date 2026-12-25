@@ -415,9 +415,9 @@ def test_startup_stats_every_worker_file_once(run_main, iotest_mod, work_dir, mo
     assert len(set(stats)) == 12
 
 
-def test_scan_worker_files(iotest_mod, work_dir):
+def test_scan_worker_files(iotest_mod, work_dir, run_files):
     dirs = [str(work_dir / "a"), str(work_dir / "b")]
-    for _, _, path in iotest_mod.worker_files(dirs, 3, 2):
+    for path in run_files(dirs, 3, 2):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(b"x" * 100)

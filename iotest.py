@@ -9,15 +9,18 @@ import heapq
 import itertools
 import json
 import math
+import multiprocessing
 import os
 import random
 import re
 import shutil
+import signal
 import socket
 import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.parse
@@ -29,7 +32,7 @@ try:
 except ImportError:
 	# Windows has no fcntl
 	fcntl = None
-from multiprocessing import Manager, Process
+from multiprocessing.managers import SyncManager
 
 numpy_available = False
 try:
@@ -91,6 +94,58 @@ except Exception:
 
 			def info(self, msg):
 				pass
+
+# ------------------------------
+# Stopping: every process of a run ends with it, and what has to be cleaned up is cleaned up on the way out.
+def end_with_parent():
+	# in a process of the run: ends it as soon as the one that started it is gone, whatever ended that one (SIGKILL and
+	# the OOM killer too), in a thread that sleeps until then. Python 3.6 and 3.7 cannot tell: there a worker goes on to
+	# the end of its pass, and the manager stays
+	parent = multiprocessing.parent_process() if sys.version_info >= (3, 8) else None
+	if parent is None:
+		return
+	def watch():
+		parent.join()
+		os._exit(1)
+	try:
+		threading.Thread(target=watch, daemon=True).start()
+	except RuntimeError:
+		# no thread to be had (ulimit -u): the run matters more
+		pass
+
+class Process(multiprocessing.Process):
+	# a worker. Ctrl+C reaches it too, but the run ends its workers itself (run_processes())
+	def run(self):
+		signal.signal(signal.SIGINT, signal.SIG_IGN)
+		end_with_parent()
+		super().run()
+
+def Manager():
+	manager = SyncManager()
+	manager.start(end_with_parent)
+	return manager
+
+def end_processes(processes):
+	live = [p for p in processes if p.is_alive()]
+	for p in live:
+		p.terminate()
+	for p in live:
+		p.join()
+
+STOP_SIGNALS = [getattr(signal, name) for name in ('SIGTERM', 'SIGHUP') if hasattr(signal, name)]
+
+def stop_run(signum, frame):
+	# SystemExit, as Ctrl+C is KeyboardInterrupt, so every clean-up on the way out runs. Once: timeout(1) signals the
+	# process and then its group, and the second signal would cut the clean-up short
+	for stop_signal in STOP_SIGNALS:
+		signal.signal(stop_signal, signal.SIG_IGN)
+	sys.exit(128 + signum)
+
+def handle_stop_signals():
+	for stop_signal in STOP_SIGNALS:
+		# one that is ignored stays ignored (nohup)
+		if signal.getsignal(stop_signal) == signal.SIG_DFL:
+			signal.signal(stop_signal, stop_run)
 
 # ------------------------------
 def format_bytes(size, use_1024_bytes=True):
@@ -757,12 +812,6 @@ def worker_dirs(directories, process_count):
 	for counter in range(process_count):
 		yield directories[counter % len(directories)], worker_counter_name(counter)
 
-def worker_files(directories, process_count, file_count):
-	# (directory, counter_name, path) of every temp file the plain workers use
-	for directory, counter_name in worker_dirs(directories, process_count):
-		for index in range(file_count):
-			yield directory, counter_name, worker_file_path(directory, counter_name, index, file_count)
-
 def scan_worker_files(directories, process_count, file_count, file_size):
 	# the plain workers' temp files as the run finds them, one os.stat per file: per worker, in counter order,
 	# (bytes its files hold, how many of them are missing or not file_size bytes). Names do not depend on the
@@ -889,23 +938,31 @@ def note_worker_run(process_count):
 	global largest_worker_run
 	largest_worker_run = max(largest_worker_run, process_count)
 
-def remove_worker_files(entries):
-	# remove only these files, then their worker dirs if now empty
-	counter_dirs = set()
-	for directory, counter_name, path in entries:
-		counter_dirs.add(os.path.join(directory, counter_name))
-		try:
-			os.remove(path)
-		except OSError:
-			pass
-	for counter_dir in counter_dirs:
-		try:
-			os.rmdir(counter_dir)
-		except OSError:
-			pass
+def run_file_names(work_dir, file_count):
+	# what is in a plain worker's directory of a run of file_count files: temp_<i>.bin, and the one that a stopped
+	# comprehensive or index pass was at, temp_<i>.bin.moved or the folder temp_<i>.bin.index
+	try:
+		names = os.listdir(work_dir)
+	except OSError:
+		return []
+	matches = [re.fullmatch(r'temp_([0-9]+)\.bin(\.moved|\.index)?', name) for name in names]
+	return [match.group() for match in matches
+		if match and len(match.group(1)) == len(str(file_count)) and 1 <= int(match.group(1)) <= file_count]
 
 def cleanup_worker_files(directories, process_count, file_count):
-	remove_worker_files(worker_files(directories, process_count, file_count))
+	# remove only the run's files, then their worker dirs if now empty
+	for directory, counter_name in worker_dirs(directories, process_count):
+		work_dir = os.path.join(directory, counter_name)
+		for name in run_file_names(work_dir, file_count):
+			remove = os.rmdir if name.endswith('.index') else os.remove
+			try:
+				remove(os.path.join(work_dir, name))
+			except OSError:
+				pass
+		try:
+			os.rmdir(work_dir)
+		except OSError:
+			pass
 
 def cleanup_meta_dirs(directories, process_count):
 	for directory, counter_name in worker_dirs(directories, process_count):
@@ -918,23 +975,44 @@ def cleanup_meta_dirs(directories, process_count):
 			pass
 
 def leftover_hint(directories, worker_count, file_count):
-	# the files of the first worker_count workers, going through them instead of holding every path
+	# the files of the first worker_count workers, a worker at a time instead of holding every path
 	count = total = 0
-	for _, _, path in worker_files(directories, worker_count, file_count):
-		try:
-			st = os.stat(path)
-		except OSError:
-			continue
-		if stat.S_ISREG(st.st_mode):
-			count += 1
-			total += st.st_size
+	for directory, counter_name in worker_dirs(directories, worker_count):
+		work_dir = os.path.join(directory, counter_name)
+		for name in run_file_names(work_dir, file_count):
+			try:
+				st = os.stat(os.path.join(work_dir, name))
+			except OSError:
+				continue
+			if stat.S_ISREG(st.st_mode):
+				count += 1
+				total += st.st_size
 	if not count:
 		return None
 	return (f"Left {count} test files ({format_bytes(total)}B) in {', '.join(directories)}; "
 		"use -cl/--cleanup to remove them.")
 
+SIMULTANEOUS_TREE = '.iotest_simul_'
+
+def simultaneous_tree(base_directory, run_id):
+	return os.path.join(base_directory, SIMULTANEOUS_TREE + run_id)
+
 def simultaneous_worker_dir(base_directory, run_id, counter):
-	return os.path.join(base_directory, f".iotest_simul_{run_id}", f"worker_{counter}")
+	return os.path.join(simultaneous_tree(base_directory, run_id), f"worker_{counter}")
+
+def left_trees_hint(directories):
+	# the trees of simultaneous runs that are in these directories after this run, which removes its own. Named, not
+	# removed: whether the run is over cannot be told from here (it may be another host's)
+	trees = []
+	for directory in directories:
+		try:
+			names = os.listdir(directory)
+		except OSError:
+			continue
+		trees.extend(os.path.join(directory, name) for name in sorted(names) if name.startswith(SIMULTANEOUS_TREE))
+	if not trees:
+		return None
+	return f"Found the files of another simultaneous run: {', '.join(trees)}. Delete them, unless that run is still going."
 
 def simultaneous_file_path(worker_dir, role, index, file_count):
 	# a simultaneous writer's files are write_<i>.bin, the layout's and the readers' read_<i>.bin
@@ -970,7 +1048,7 @@ def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zero
 def cleanup_simultaneous_tree(directories, run_id):
 	# the run's tree in each directory that has one
 	for base in directories:
-		shutil.rmtree(os.path.join(base, f".iotest_simul_{run_id}"), ignore_errors=True)
+		shutil.rmtree(simultaneous_tree(base, run_id), ignore_errors=True)
 
 def run_layout(file_count, file_size, directories, run_id, workers,
 		quiet, zeros, tl, unique=False, block_size=None, verify=False, manager=None):
@@ -991,9 +1069,7 @@ def run_layout(file_count, file_size, directories, run_id, workers,
 		counter_str = worker_counter_name(counter)
 		p = Process(target=layout_worker, args=(file_count, file_size, assigned_directory, run_id, counter_str, quiet, zeros, unique, block_size, verify, layout_errors))
 		layout_processes.append(p)
-	start_processes(layout_processes)
-	for p in layout_processes:
-		p.join()
+	run_processes(layout_processes)
 	# one bulk fetch: iterating a proxy costs a round trip per item. A worker that died (a MemoryError making
 	# its content, a directory it cannot create, ...) reported nothing, so all its files count as failed
 	failures = layout_errors[:] + dead_worker_errors(layout_processes, file_count)
@@ -1080,13 +1156,24 @@ def warn_late_starts(tl, mode, late, process_count):
 	if late:
 		tl.teelog(f"{len(late)} of {process_count} workers started late in {mode} mode, up to {max(late):.4f} s late; sync figures include the delay.", level='warning')
 
-def start_processes(processes):
+def start_and_join(processes):
 	# POSIX multiprocessing flushes stdout before starting a child, Windows does not: without this, piped
 	# output there shows the workers' lines ahead of what this process printed before starting them
 	sys.stdout.flush()
 	sys.stderr.flush()
 	for p in processes:
 		p.start()
+	for p in processes:
+		p.join()
+
+def run_processes(processes):
+	# runs a pass's processes to their end. When the run is stopped before that (Ctrl+C, a signal, an error), they are
+	# ended first, so nothing writes any more when its files are cleaned up. The loops are in functions of their own: from
+	# Python 3.12 a Ctrl+C at the jump back of a loop directly in the try passes the finally (cpython issue 139622)
+	try:
+		start_and_join(processes)
+	finally:
+		end_processes(processes)
 
 def dead_worker_errors(processes, file_count):
 	# a worker hands its results over only at the very end, so one that dies
@@ -1545,9 +1632,27 @@ def main(file_size, file_count, process_count, directory,modes,quiet,zeros,tl=No
 		simultaneous_skip_layout=simultaneous_skip_layout, simultaneous_skip_cleanup=simultaneous_skip_cleanup,
 		simultaneous_layout_workers=simultaneous_layout_workers)
 
-def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=None,
+def cleanup_run(options, process_count):
+	# only after passes that use the temp files: a meta run has nothing but its own directories
+	if any(mode in WORKER_FILE_MODES for mode in options.modes):
+		cleanup_worker_files(options.directories, process_count, options.file_count)
+	if 'meta' in options.modes:
+		cleanup_meta_dirs(options.directories, process_count)
+
+def run_iotest(options, tl=None, **settings):
+	# one run (run_passes() names the settings). With -cl its test files are deleted however it ends: done, failed or
+	# stopped, but not when a check refused it, before anything was written
+	process_counts = []
+	try:
+		return run_passes(options, tl, process_counts, **settings)
+	finally:
+		if options.cleanup and process_counts:
+			cleanup_run(options, process_counts[0])
+
+def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_write_count=None,
 		simultaneous_run_id=None, simultaneous_skip_layout=False, simultaneous_skip_cleanup=False,
 		simultaneous_layout_workers=None):
+	# process_counts gets the process count the run uses, once the checks have passed, before anything is written
 	# read before the tuning override below: attempts must keep the digits off the JSON's stdout too
 	json_to_stdout = options.json_path == '-'
 	if tuning_attempt:
@@ -1634,6 +1739,7 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 		sys.exit(1)
 	# recorded before any worker writes, so -cl after tuning also covers an attempt that
 	# never finished (Ctrl+C, a failing report write, ...)
+	process_counts.append(process_count)
 	if any(mode in WORKER_FILE_MODES for mode in modes):
 		note_worker_run(process_count)
 	if phyFreeMemory > 0 and estimatedTotalMemory > phyFreeMemory * 0.9:
@@ -1688,9 +1794,7 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 				p = Process(target=benchmarkGenSpeed, args=(buffer_size, file_count,zeros,results,options.benchmark_time))
 				processes.append(p)
 			genStartTime = time.perf_counter()
-			start_processes(processes)
-			for p in processes:
-				p.join()
+			run_processes(processes)
 			processes.clear()
 			genTime = time.perf_counter() - genStartTime
 			genSpeed = sum(results[:])
@@ -1767,9 +1871,7 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 							role_late, False, pass_timeline, block_size, verify, run_id)) for counter in range(count)]
 					write_processes = role_workers('write', write_count, write_results, write_late)
 					read_processes = role_workers('read', read_count, read_results, read_late)
-					start_processes(write_processes + read_processes)
-					for p in write_processes + read_processes:
-						p.join()
+					run_processes(write_processes + read_processes)
 					# one bulk fetch per list: iterating a proxy costs a round trip per item
 					write_results, read_results = write_results[:], read_results[:]
 					write_late, read_late = write_late[:], read_late[:]
@@ -1798,9 +1900,7 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 				counter = worker_counter_name(counter)
 				p = Process(target=worker, args=(file_count, file_size, assigned_directory, results, mode, counter, quiet, zeros, thread_start_time, unique, late, json_to_stdout, pass_timeline, block_size, verify))
 				processes.append(p)
-			start_processes(processes)
-			for p in processes:
-				p.join()
+			run_processes(processes)
 			dead_errors = dead_worker_errors(processes, file_count)
 			processes.clear()
 			# one bulk fetch per list: iterating a proxy costs a round trip per item
@@ -1885,13 +1985,6 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 		print(f"Log file: {tl.logFileName}")
 	if options.json_path:
 		write_json_summary(options.json_path, build_json_summary(options, started, key_stats, keys, report_errors, start_late), tl, report_errors)
-	if options.cleanup:
-		# only after passes that use the temp files: -pc 64 -fc 100000 meta would otherwise try 6.4 million
-		# unlinks of files that never existed. Meta passes clean up their own directories
-		if any(mode in WORKER_FILE_MODES for mode in modes):
-			cleanup_worker_files(directories, process_count, file_count)
-		if 'meta' in modes:
-			cleanup_meta_dirs(directories, process_count)
 	if options.message_end_point_address and short_reports:
 		send_short_reports(options.message_end_point_address, short_reports, tl)
 	def by_key(field):
@@ -2265,14 +2358,20 @@ def climain():
 		echo(f'Read target throughput: {format_bytes(read_target)}B/s')
 	if 'benchmark' not in modes and len(modes) == 1:
 		echo(f'Writing to {", ".join(options.directories)}')
-	if throughput_tuning:
-		tune_for_targets(options, tl, write_target, read_target)
-		result = None
-	else:
-		result = run_iotest(options, tl=tl)
-	if not options.cleanup and ('write' in modes or 'random' in modes or 'read' in modes):
-		hint = leftover_hint(options.directories, largest_worker_run, options.file_count)
-		if hint:
+	handle_stop_signals()
+	result = None
+	try:
+		if throughput_tuning:
+			tune_for_targets(options, tl, write_target, read_target)
+		else:
+			result = run_iotest(options, tl=tl)
+	finally:
+		# however the run ended. Its workers have; the manager may just have been starting when it was stopped
+		end_processes(multiprocessing.active_children())
+		hints = [left_trees_hint(options.directories)]
+		if not options.cleanup:
+			hints.append(leftover_hint(options.directories, largest_worker_run, options.file_count))
+		for hint in filter(None, hints):
 			tl.teeprint(hint)
 	if result is not None and (total_failed_ops(result) or result['report_errors']):
 		sys.exit(1)
