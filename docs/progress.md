@@ -8,7 +8,7 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 ## Open work
 
 ### simple-iotest 3.73.0
-- **Nothing queued.** The next version starts from what 3.72.0's review or an operator finds. State: none open.
+- **Figures that are wrong, and what a stopped run leaves behind.** Two fresh readers took 3.72.0's code on 2026-12-24 and 2026-12-25; each finding is run first, then mended. In `simultaneous` mode the readers' sync figures are taken over the writers' time (since 3.66.0); a read pass that has to make files anew counts the writing; `meta`'s sync IOPS counts the workers' exit; the tuners can end with "Overshot" where a setting met the target; `-ts` smaller than one file per worker writes more than asked; on ZFS before OpenZFS 2.4 reads after a write can come from memory, without a word; a Ctrl-C with `-cl` leaves the files, a SIGTERM the workers. State: being built (feat/3730, 2026-12-25). From: the user, 2026-12-25, typed to chief: "for the reviews and unfinished works, I think we should still finish them."
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. None today: 3.72.0 settled both.
