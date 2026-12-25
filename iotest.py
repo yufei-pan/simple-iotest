@@ -1167,15 +1167,6 @@ def supports_write_throughput_tuning(modes):
 def supports_read_throughput_tuning(modes):
 	return 'read' in modes or 'comprehensive' in modes or 'simultaneous' in modes
 
-def throughput_status(measured, target):
-	if measured is None:
-		return 'missing'
-	if measured < target:
-		return 'below'
-	if measured <= target * TUNING_TOLERANCE:
-		return 'ok'
-	return 'above'
-
 def sync_bandwidth_bps(outResults, totalTime, file_size, file_count, process_count, mode, mode_process_counts=None):
 	if mode not in outResults or mode not in totalTime or totalTime[mode] <= 0:
 		return None
@@ -1184,10 +1175,12 @@ def sync_bandwidth_bps(outResults, totalTime, file_size, file_count, process_cou
 	return total_size / totalTime[mode]
 
 def measure_role_bandwidth(result, role):
+	# of the role's first pass: the keys of several are write_1, write_2, ...
+	key = role if role in result['outResults'] else f'{role}_1'
 	return sync_bandwidth_bps(
 		result['outResults'], result['totalTime'],
 		result['file_size'], result['file_count'],
-		result['process_count'], role,
+		result['process_count'], key,
 		result.get('mode_process_counts'))
 
 def calc_iops(op_times, total_time, process_count):
@@ -1967,90 +1960,68 @@ def _finalize_tuning_run(options, tl, process_count, simultaneous_write_count=No
 		if total_failed_ops(result) or result['report_errors']:
 			sys.exit(1)
 
-def tune_single_role(options, tl, role, target_bps):
-	pc = options.process_count
-	tl.teeprint(f"Target throughput tuning: {role} target={format_bytes(target_bps)}B/s, starting process_count={pc}")
+def format_throughput(measured, targets):
+	return ' '.join(f"{role}={format_bytes(bps)}B/s" + (f" (target {format_bytes(targets[role])}B/s)" if role in targets else '')
+		for role, bps in measured.items())
+
+def measure_roles(result, roles, tl):
+	measured = {role: measure_role_bandwidth(result, role) for role in roles}
+	if None in measured.values():
+		tl.teeerror(f"Cannot measure sync bandwidth for {'/'.join(roles)}")
+		sys.exit(1)
+	return measured
+
+def fewest_workers(run, counts, most):
+	# every tuner's search: the setting with the fewest workers that reached every target (None when none did), and
+	# whether it is within TUNING_TOLERANCE of them. counts: {role: workers} to start with (one entry for roles that
+	# share their workers); most: how many there are together. run(attempt, counts) runs one attempt and returns the
+	# counts it ran with (a memory cut can lower them), how many times its target each reached, and the setting to
+	# return for it. The next attempt goes where that points: in proportion, rounded up, since a worker too few misses
+	# the target. The search ends close to the targets, when it points to counts already tried, or at the attempt limit
+	tried, best, fewest, close = [], None, None, False
 	for attempt in range(1, MAX_TUNING_ATTEMPTS + 1):
-		result = _run_tuning_main(options, tl, pc)
-		effective_pc = result['process_count']
-		measured = measure_role_bandwidth(result, role)
-		if measured is None:
-			tl.teeerror(f"Cannot measure sync bandwidth for {role}")
-			sys.exit(1)
-		status = throughput_status(measured, target_bps)
-		tl.teeprint(f"tpt attempt {attempt}: pc={effective_pc} {role}={format_bytes(measured)}B/s "
-			f"target={format_bytes(target_bps)}B/s (max {format_bytes(target_bps * TUNING_TOLERANCE)}B/s)")
-		if status == 'below':
-			if attempt == 1:
-				tl.teeerror(f"Cannot meet {role} target throughput {format_bytes(target_bps)}B/s: "
-					f"measured {format_bytes(measured)}B/s at process_count={effective_pc}. "
-					f"Not increasing process_count.")
-			else:
-				tl.teeerror(f"Overshot {role} target while tuning: measured {format_bytes(measured)}B/s "
-					f"at process_count={effective_pc}.")
-			sys.exit(1)
-		if status == 'ok':
-			tl.teeprint(f"{role} target throughput reached: process_count={effective_pc}, "
-				f"measured={format_bytes(measured)}B/s")
-			_finalize_tuning_run(options, tl, effective_pc)
-			return 0
-		if effective_pc <= 1:
-			tl.teeprint(f"At process_count=1, {role} measured {format_bytes(measured)}B/s still above target; "
-				f"accepting as best effort.")
-			_finalize_tuning_run(options, tl, 1)
-			return 0
-		new_pc = max(1, int(effective_pc * target_bps / measured))
-		if new_pc >= effective_pc:
-			new_pc = effective_pc - 1
-		pc = new_pc
-	tl.teeerror("Target throughput tuning exceeded maximum attempts.")
+		tried.append(counts)
+		counts, reached, setting = run(attempt, counts)
+		tried.append(counts)
+		total = sum(counts.values())
+		if min(reached.values()) >= 1 and (fewest is None or total <= fewest):
+			best, fewest, close = setting, total, max(reached.values()) <= TUNING_TOLERANCE
+			if close:
+				break
+		counts = {role: math.ceil(count / reached[role]) for role, count in counts.items()}
+		total = sum(counts.values())
+		if total > most:
+			# more than there are: all there are, shared out as they asked, at least one each
+			counts = {role: max(count * most // total, 1) for role, count in counts.items()}
+		if counts in tried:
+			break
+	return best, close
+
+def accept_tuning(tl, setting, close, measured, targets):
+	verdict = 'Target throughput reached' if close else 'Above target with the fewest workers that reached it; accepting as best effort'
+	tl.teeprint(f"{verdict}: {setting}, {format_throughput(measured, targets)}")
+
+def give_up_tuning(tl, process_count):
+	tl.teeerror(f"Cannot reach the target throughput with process_count={process_count} or less. Not increasing process_count.")
 	sys.exit(1)
 
-def tune_dual_role_shared_pc(options, tl, write_target, read_target):
-	pc = options.process_count
-	tl.teeprint(f"Target throughput tuning: write target={format_bytes(write_target)}B/s, "
-		f"read target={format_bytes(read_target)}B/s, starting process_count={pc}")
-	for attempt in range(1, MAX_TUNING_ATTEMPTS + 1):
-		result = _run_tuning_main(options, tl, pc)
-		effective_pc = result['process_count']
-		write_measured = measure_role_bandwidth(result, 'write')
-		read_measured = measure_role_bandwidth(result, 'read')
-		if write_measured is None or read_measured is None:
-			tl.teeerror("Cannot measure sync bandwidth for write/read")
-			sys.exit(1)
-		write_status = throughput_status(write_measured, write_target)
-		read_status = throughput_status(read_measured, read_target)
-		tl.teeprint(f"tpt attempt {attempt}: pc={effective_pc} write={format_bytes(write_measured)}B/s "
-			f"(target {format_bytes(write_target)}B/s) read={format_bytes(read_measured)}B/s "
-			f"(target {format_bytes(read_target)}B/s)")
-		if write_status == 'below' or read_status == 'below':
-			if attempt == 1:
-				if write_status == 'below':
-					tl.teeerror(f"Cannot meet write target throughput {format_bytes(write_target)}B/s: "
-						f"measured {format_bytes(write_measured)}B/s at process_count={effective_pc}.")
-				if read_status == 'below':
-					tl.teeerror(f"Cannot meet read target throughput {format_bytes(read_target)}B/s: "
-						f"measured {format_bytes(read_measured)}B/s at process_count={effective_pc}.")
-				tl.teeerror("Not increasing process_count.")
-			else:
-				tl.teeerror("Overshot target while tuning shared process_count.")
-			sys.exit(1)
-		if write_status == 'ok' or read_status == 'ok':
-			tl.teeprint(f"Target throughput reached: process_count={effective_pc}, "
-				f"write={format_bytes(write_measured)}B/s, read={format_bytes(read_measured)}B/s")
-			_finalize_tuning_run(options, tl, effective_pc)
-			return 0
-		if effective_pc <= 1:
-			tl.teeprint("At process_count=1, both write and read still above target; accepting as best effort.")
-			_finalize_tuning_run(options, tl, 1)
-			return 0
-		new_pc = max(1, min(int(effective_pc * write_target / write_measured),
-			int(effective_pc * read_target / read_measured)))
-		if new_pc >= effective_pc:
-			new_pc = effective_pc - 1
-		pc = new_pc
-	tl.teeerror("Target throughput tuning exceeded maximum attempts.")
-	sys.exit(1)
+def tune_process_count(options, tl, targets):
+	# plain passes: every role runs with the one process count
+	most = options.process_count
+	tl.teeprint(f"Target throughput tuning: {format_throughput(targets, {})}, starting process_count={most}")
+	def run(attempt, counts):
+		result = _run_tuning_main(options, tl, counts['processes'])
+		process_count = result['process_count']
+		measured = measure_roles(result, targets, tl)
+		tl.teeprint(f"tpt attempt {attempt}: pc={process_count} {format_throughput(measured, targets)}")
+		reached = min(measured[role] / target for role, target in targets.items())
+		return {'processes': process_count}, {'processes': reached}, (process_count, measured)
+	best, close = fewest_workers(run, {'processes': most}, most)
+	if best is None:
+		give_up_tuning(tl, most)
+	process_count, measured = best
+	accept_tuning(tl, f"process_count={process_count}", close, measured, targets)
+	_finalize_tuning_run(options, tl, process_count)
 
 def estimate_simultaneous_split(process_count, write_target, read_target):
 	total_target = write_target + read_target
@@ -2058,11 +2029,10 @@ def estimate_simultaneous_split(process_count, write_target, read_target):
 	read_count = process_count - write_count
 	return write_count, read_count
 
-def tune_simultaneous(options, tl, write_target, read_target):
+def tune_simultaneous(options, tl, targets):
 	# its attempts, and its final run, benchmark generation for this long
 	options = options.replace(benchmark_time=SIMULTANEOUS_TUNING_BENCHMARK_TIME)
 	max_pc = options.process_count
-	pc = options.process_count
 	directories = options.directories
 	for output_dir in directories:
 		os.makedirs(output_dir, exist_ok=True)
@@ -2070,57 +2040,26 @@ def tune_simultaneous(options, tl, write_target, read_target):
 	layout_workers = max(max_pc - 1, 1)
 	# every run reads the layout written here, once, and leaves the tree for the next
 	sim_session = {'simultaneous_run_id': run_id, 'simultaneous_skip_layout': True, 'simultaneous_skip_cleanup': True}
-	if write_target and read_target:
-		write_count, read_count = estimate_simultaneous_split(pc, write_target, read_target)
-		split_note = (f"estimated {write_count} writers + {read_count} readers from target ratio "
-			f"({format_bytes(write_target)}B/s write / {format_bytes(read_target)}B/s read)")
+	both = len(targets) == 2
+	if both:
+		write_count, read_count = estimate_simultaneous_split(max_pc, targets['write'], targets['read'])
 	else:
-		write_count = pc // 2
-		read_count = pc - write_count
-		split_note = f"{write_count} writers + {read_count} readers"
-	target_desc = []
-	if write_target:
-		target_desc.append(f"write={format_bytes(write_target)}B/s")
-	if read_target:
-		target_desc.append(f"read={format_bytes(read_target)}B/s")
-	tl.teeprint(f"Simultaneous throughput tuning: {', '.join(target_desc)}, "
-		f"starting process_count={pc} ({split_note})")
-	def reset_split_for_pc(new_pc):
-		nonlocal write_count, read_count
-		if write_target and read_target:
-			write_count, read_count = estimate_simultaneous_split(new_pc, write_target, read_target)
-		else:
-			write_count = new_pc // 2
-			read_count = new_pc - write_count
-	def shift_to_writers(n):
-		# n workers move from reading to writing (n < 0: from writing to reading)
-		nonlocal write_count, read_count
-		write_count += n
-		read_count -= n
-	def finalize_simultaneous_tuning():
-		_finalize_tuning_run(options, tl, pc, write_count, simultaneous_session=sim_session)
-	last_valid = None
-	def note_valid_config():
-		nonlocal last_valid
-		last_valid = {
-			'pc': pc,
-			'write_count': write_count,
-			'read_count': read_count,
-			'write_measured': write_measured,
-			'read_measured': read_measured,
-		}
-	def accept_last_valid(reason):
-		nonlocal pc, write_count, read_count
-		if last_valid is None:
-			return False
-		pc = last_valid['pc']
-		write_count = last_valid['write_count']
-		read_count = last_valid['read_count']
-		tl.teeprint(f"{reason} Accepting {write_count}w+{read_count}r at pc={pc} "
-			f"(write={format_bytes(last_valid['write_measured'])}B/s, "
-			f"read={format_bytes(last_valid['read_measured'])}B/s).")
-		finalize_simultaneous_tuning()
-		return True
+		write_count, read_count = max_pc // 2, max_pc - max_pc // 2
+	tl.teeprint(f"Simultaneous throughput tuning: {format_throughput(targets, {})}, starting process_count={max_pc} "
+		f"({write_count} writers + {read_count} readers{' from target ratio' if both else ''})")
+	# the attempts need only the simultaneous pass, whatever passes the final run has beside it
+	attempt_options = options.replace(modes=['simultaneous'])
+	def run(attempt, counts):
+		# with one target its role is tuned, and the other role has the other workers
+		process_count = sum(counts.values()) if both else max_pc
+		writers = counts['write'] if 'write' in counts else process_count - counts['read']
+		result = _run_tuning_main(attempt_options, tl, process_count, writers, simultaneous_session=sim_session)
+		measured = measure_roles(result, ('write', 'read'), tl)
+		ran = result['mode_process_counts']
+		tl.teeprint(f"tpt attempt {attempt}: pc={result['process_count']} ({ran['write']}w+{ran['read']}r) "
+			f"{format_throughput(measured, targets)}")
+		return ({role: ran[role] for role in targets}, {role: measured[role] / target for role, target in targets.items()},
+			(ran['write'], ran['read'], measured))
 	# the layout is written here, outside run_iotest(), so check before it; the split
 	# can move to max_pc - 1 writers while tuning
 	needed, _ = space_needed(['simultaneous'], options.file_size, options.file_count, max_pc, directories,
@@ -2133,119 +2072,13 @@ def tune_simultaneous(options, tl, write_target, read_target):
 			options.verify)
 		if layout_failures:
 			sys.exit(1)
-		for attempt in range(1, MAX_TUNING_ATTEMPTS + 1):
-			result = _run_tuning_main(options, tl, pc, write_count, simultaneous_session=sim_session)
-			write_measured = measure_role_bandwidth(result, 'write')
-			read_measured = measure_role_bandwidth(result, 'read')
-			if write_measured is None or read_measured is None:
-				tl.teeerror("Cannot measure sync bandwidth for simultaneous write/read")
-				sys.exit(1)
-			# the split the run used: its memory check may have cut the process count below the one asked for
-			pc = result['process_count']
-			write_count, read_count = result['mode_process_counts']['write'], result['mode_process_counts']['read']
-			write_status = throughput_status(write_measured, write_target) if write_target else None
-			read_status = throughput_status(read_measured, read_target) if read_target else None
-			tl.teeprint(f"tpt attempt {attempt}: pc={pc} ({write_count}w+{read_count}r) "
-				f"write={format_bytes(write_measured)}B/s read={format_bytes(read_measured)}B/s")
-			if not (write_target and read_target):
-				# one target: its role gains a worker while below it and gives one up while above it, then pc goes down
-				role = 'write' if write_target else 'read'
-				status, measured, target = (write_status, write_measured, write_target) if write_target else (read_status, read_measured, read_target)
-				role_count, other_count = (write_count, read_count) if write_target else (read_count, write_count)
-				to_role = 1 if write_target else -1
-				if status != 'below':
-					note_valid_config()
-				if status == 'below':
-					if accept_last_valid(f"Cannot reduce {role} workers without missing {role} target;"):
-						return 0
-					if other_count > 1:
-						shift_to_writers(to_role)
-						continue
-					tl.teeerror(f"Cannot meet {role} target throughput {format_bytes(target)}B/s: "
-						f"measured {format_bytes(measured)}B/s.")
-					sys.exit(1)
-				if status == 'ok':
-					tl.teeprint(f"{role.capitalize()} target reached: {write_count} writers + {read_count} readers, "
-						f"measured={format_bytes(measured)}B/s")
-					finalize_simultaneous_tuning()
-					return 0
-				if role_count > 1:
-					shift_to_writers(-to_role)
-					continue
-				if pc > 2:
-					pc -= 1
-					reset_split_for_pc(pc)
-					continue
-				tl.teeprint("At minimum simultaneous configuration; accepting as best effort.")
-				finalize_simultaneous_tuning()
-				return 0
-			if write_status == 'below' and read_status == 'below':
-				tl.teeerror("Cannot meet both write and read target throughput at current process_count.")
-				tl.teeerror(f"Write measured {format_bytes(write_measured)}B/s "
-					f"(target {format_bytes(write_target)}B/s).")
-				tl.teeerror(f"Read measured {format_bytes(read_measured)}B/s "
-					f"(target {format_bytes(read_target)}B/s).")
-				sys.exit(1)
-			if write_status != 'below' and read_status != 'below':
-				note_valid_config()
-			if write_status == 'below' or read_status == 'below':
-				if accept_last_valid("Cannot adjust worker ratio without missing a target;"):
-					return 0
-				if write_status == 'below' and read_count > 1:
-					shift_to_writers(1)
-					continue
-				if read_status == 'below' and write_count > 1:
-					shift_to_writers(-1)
-					continue
-				tl.teeerror("Cannot balance simultaneous write/read ratio to meet both targets.")
-				sys.exit(1)
-			if write_status == 'ok' and read_status == 'ok':
-				if pc <= 2:
-					tl.teeprint(f"Both targets reached: pc={pc} ({write_count}w+{read_count}r), "
-						f"write={format_bytes(write_measured)}B/s, read={format_bytes(read_measured)}B/s")
-					finalize_simultaneous_tuning()
-					return 0
-				pc -= 1
-				reset_split_for_pc(pc)
-				continue
-			if write_status == 'above' and read_status == 'above':
-				write_ratio = write_measured / write_target
-				read_ratio = read_measured / read_target
-				if write_ratio > read_ratio and write_count > 1:
-					shift_to_writers(-1)
-					continue
-				if read_ratio > write_ratio and read_count > 1:
-					shift_to_writers(1)
-					continue
-				if pc > 2:
-					pc -= 1
-					reset_split_for_pc(pc)
-					continue
-				tl.teeprint("At minimum simultaneous configuration with both above target; accepting as best effort.")
-				finalize_simultaneous_tuning()
-				return 0
-			if write_status == 'above' and read_status == 'ok':
-				if write_count > 1:
-					shift_to_writers(-1)
-					continue
-				if pc > 2:
-					pc -= 1
-					reset_split_for_pc(pc)
-					continue
-				finalize_simultaneous_tuning()
-				return 0
-			if read_status == 'above' and write_status == 'ok':
-				if read_count > 1:
-					shift_to_writers(1)
-					continue
-				if pc > 2:
-					pc -= 1
-					reset_split_for_pc(pc)
-					continue
-				finalize_simultaneous_tuning()
-				return 0
-		tl.teeerror("Simultaneous throughput tuning exceeded maximum attempts.")
-		sys.exit(1)
+		start = {'write': write_count, 'read': read_count}
+		best, close = fewest_workers(run, {role: start[role] for role in targets}, max_pc if both else max_pc - 1)
+		if best is None:
+			give_up_tuning(tl, max_pc)
+		write_count, read_count, measured = best
+		accept_tuning(tl, f"{write_count} writers + {read_count} readers", close, measured, targets)
+		_finalize_tuning_run(options, tl, write_count + read_count, write_count, simultaneous_session=sim_session)
 	finally:
 		cleanup_simultaneous_tree(directories, run_id)
 		tl.teeprint("Simultaneous mode: cleaned up temporary files.")
@@ -2262,27 +2095,13 @@ def tune_for_targets(options, tl, write_target, read_target):
 			sys.exit(1)
 	# clean up once at the end, not in each run: a read attempt would have to lay its files out again
 	largest_worker_run = 0
+	targets = {role: target for role, target in (('write', write_target), ('read', read_target)) if target}
+	tune = tune_simultaneous if 'simultaneous' in options.modes else tune_process_count
 	try:
-		_tune_for_targets(options.replace(cleanup=False), tl, write_target, read_target)
+		tune(options.replace(cleanup=False), tl, targets)
 	finally:
 		if options.cleanup:
 			cleanup_worker_files(options.directories, largest_worker_run, options.file_count)
-
-def _tune_for_targets(options, tl, write_target, read_target):
-	modes = options.modes
-	if 'simultaneous' in modes:
-		tune_simultaneous(options, tl, write_target, read_target)
-		return
-	is_comprehensive = 'comprehensive' in modes
-	is_dual_phase = 'write' in modes and 'read' in modes and not is_comprehensive
-	if write_target and read_target and (is_comprehensive or is_dual_phase):
-		tune_dual_role_shared_pc(options, tl, write_target, read_target)
-		return
-	if write_target:
-		tune_single_role(options, tl, 'write', write_target)
-		return
-	if read_target:
-		tune_single_role(options, tl, 'read', read_target)
 
 def parse_size_arg(size_arg, unitless_as_mb=True):
 	size_arg = str(size_arg).strip().lower()
