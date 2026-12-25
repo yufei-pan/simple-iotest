@@ -82,3 +82,62 @@ def test_modes_that_write_nothing_skip_dedup_detection(run_main, work_dir, rec_t
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
     run_main(["index"], tl=rec_tl)
     assert not any("nfs4" in m for m in rec_tl.messages)
+
+
+# ---------------------------------------------------------------------------
+# reads that a cache iotest cannot drop can answer
+# ---------------------------------------------------------------------------
+
+FROM_MEMORY = "To measure the disks, read more than that memory holds (-ts)."
+
+
+def on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache):
+    lines = [ROOT, mountinfo_line(os.path.realpath(work_dir), "zfs", "tank/data")]
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
+    monkeypatch.setattr(iotest_mod, "zfs_dedup_property", lambda dataset: "off")
+    # raising=False: these tests also run against older releases, which do not ask
+    monkeypatch.setattr(iotest_mod, "zfs_drops_its_cache", lambda: drops_cache, raising=False)
+
+
+def report_section(rec_tl, key):
+    report = "\n".join(rec_tl.printed)
+    return report.split("Report for %s mode:" % key, 1)[1].split("-" * 80, 1)[0]
+
+
+@pytest.mark.parametrize("modes,read_key,other_key", [(["write", "read"], "read", "write"), (["simultaneous"], "read", "write"),
+                                                      (["comprehensive"], "read", "stat")])
+def test_reads_on_zfs_say_that_they_can_come_from_memory(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, modes, read_key, other_key):
+    on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache=False)
+    run_main(modes, process_count=2, tl=rec_tl)
+    assert len([m for m in rec_tl.logged if FROM_MEMORY in m and "is on ZFS (tank/data)" in m]) == 1
+    assert FROM_MEMORY in report_section(rec_tl, read_key)
+    assert FROM_MEMORY not in report_section(rec_tl, other_key)
+
+
+@pytest.mark.parametrize("modes,drops_cache", [(["write", "read"], True), (["write"], False), (["index", "meta"], False)])
+def test_no_such_note_where_the_cache_is_dropped_or_nothing_is_read(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, modes, drops_cache):
+    on_zfs(iotest_mod, monkeypatch, work_dir, drops_cache)
+    run_main(modes, tl=rec_tl)
+    assert not any(FROM_MEMORY in m for m in rec_tl.messages)
+
+
+@pytest.mark.parametrize("fstype,warns", [("nfs4", True), ("cifs", True), ("xfs", False)])
+def test_reads_from_a_server_say_that_it_can_answer_from_its_memory(iotest_mod, fstype, warns):
+    lines = [ROOT, mountinfo_line("/mnt/nas", fstype, "server:/export")]
+    warning = iotest_mod.cache_warning("/mnt/nas/run1", lines)
+    assert (warning is not None) == warns
+    if warns:
+        assert "is on %s (server:/export), whose server can answer reads from its memory" % fstype in warning
+
+
+@pytest.mark.parametrize("version,drops", [("2.4.0-1", True), ("2.4.4-pve1", True), ("3.0.1", True), ("2.10.0", True), ("2.3.9-1", False),
+                                           ("2.2.99", False), ("0.8.6-1", False), ("", False), (None, False)])
+def test_zfs_drops_its_cache_from_2_4(iotest_mod, monkeypatch, tmp_path, version, drops):
+    path = tmp_path / "version"
+    if version is not None:
+        path.write_text(version + "\n")
+    real_open = open
+    asked = []
+    monkeypatch.setattr(iotest_mod, "open", lambda name, *a, **k: asked.append(name) or real_open(str(path), *a, **k), raising=False)
+    assert iotest_mod.zfs_drops_its_cache() is drops
+    assert asked == ["/sys/module/zfs/version"]

@@ -1498,6 +1498,32 @@ def dedup_warning(directory, mountinfo_lines):
 	return (f"Warning! {directory} {reason}. Each worker writes identical files, "
 		"so results may be optimistic. Use -u/--unique_files to make every file unique.")
 
+def zfs_drops_its_cache():
+	# OpenZFS keeps files in a cache of its own, the ARC. posix_fadvise(DONTNEED), which iotest drops cached files with, is
+	# ignored up to 2.2, reaches only the kernel's page cache in 2.3, and evicts from the ARC from 2.4 (zpl_fadvise() in
+	# its zpl_file.c)
+	try:
+		with open('/sys/module/zfs/version') as f:
+			version_text = f.read()
+	except OSError:
+		return False
+	match = re.match(r'([0-9]+)\.([0-9]+)', version_text)
+	return match is not None and (int(match.group(1)), int(match.group(2))) >= (2, 4)
+
+def cache_warning(directory, mountinfo_lines):
+	# for passes that read: a cache that iotest cannot drop
+	mount = find_mount(os.path.realpath(directory), mountinfo_lines)
+	if not mount:
+		return None
+	fstype, source = mount
+	if fstype in NETWORK_FILESYSTEMS:
+		reason = f"is on {fstype} ({source}), whose server can answer reads from its memory"
+	elif fstype == 'zfs' and not zfs_drops_its_cache():
+		reason = f"is on ZFS ({source}), which can answer reads from its own cache in memory (dropped before a read only from OpenZFS 2.4)"
+	else:
+		return None
+	return f"Warning! {directory} {reason}. To measure the disks, read more than that memory holds (-ts)."
+
 REPORT_SUFFIXES = ('.csv', '_report.txt', '_ops.csv')
 
 def report_base_name(modes, directories, file_size, file_count, process_count, current_date_time):
@@ -1588,14 +1614,14 @@ def summarize_key(times, failed, effective_pc, total_time, file_size, has_bytes)
 			stats['io_time_pct'] = total_p_time / total_time * 100
 	return stats
 
-def format_key_report(mode, stats, late, estimated, zeros, dedup_notes, planned_ops=None):
+def format_key_report(mode, stats, late, estimated, zeros, storage_notes, planned_ops=None):
 	# planned_ops: the files of a failed layout pass, whose writes are not timed
 	report = ["*"*80, f"Report for {mode} mode:"]
-	# the content warnings are about timed results, which a layout section has none of
+	# these warnings are about timed results, which a layout section has none of
 	if planned_ops is None:
 		if zeros:
 			report.append("Warning! Using zeros for file content. Compressed filesystems will show optimistic results.")
-		report.extend(dedup_notes)
+		report.extend(storage_notes)
 	op_count = stats['ops'] + stats['failed'] if planned_ops is None else planned_ops
 	if stats['failed']:
 		report.append(f"Failed {mode} ops:      \t{stats['failed']} of {op_count}, first error: {stats['first_error']}")
@@ -1763,8 +1789,11 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 	# index and benchmark write no file data, so dedup cannot skew them
 	if not unique and not tuning_attempt and any(mode not in ('index', 'benchmark', 'meta') for mode in modes):
 		dedup_notes = [note for note in (dedup_warning(d, mountinfo) for d in directories) if note]
-		for note in dedup_notes:
-			tl.teelog(note, level='warning')
+	cache_notes = []
+	if not tuning_attempt and any(mode in ('read', 'random', 'comprehensive', 'simultaneous') for mode in modes):
+		cache_notes = [note for note in (cache_warning(d, mountinfo) for d in directories) if note]
+	for note in dedup_notes + cache_notes:
+		tl.teelog(note, level='warning')
 	processes = []
 	# result key -> its record (add_key())
 	keys = {}
@@ -2014,7 +2043,8 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 		planned_ops = record['planned_ops']
 		op_count = stats['ops'] + stats['failed'] if planned_ops is None else planned_ops
 		failed_note = f", {stats['failed']} of {op_count} ops failed" if failed else ''
-		report.extend(format_key_report(mode, stats, record['late'], record['estimated'], zeros, dedup_notes, planned_ops))
+		storage_notes = dedup_notes + (cache_notes if 'read' in mode else [])
+		report.extend(format_key_report(mode, stats, record['late'], record['estimated'], zeros, storage_notes, planned_ops))
 		if not record['times']:
 			if options.message_end_point_address and failed:
 				failed_text = f"all {op_count}" if stats['failed'] == op_count else f"{stats['failed']} of {op_count}"
