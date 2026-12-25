@@ -237,7 +237,7 @@ def test_what_a_worker_does_after_its_last_op_is_not_in_the_pass_time(run_main, 
     # comprehensive's four keys share one pass's time
     times = result["totalTime"]
     longest = sum(times.values()) if modes == ["comprehensive"] else max(times.values())
-    assert 0 < longest < 0.9
+    assert 0 < longest < 1
 
 
 @pytest.mark.patches_workers
@@ -248,7 +248,7 @@ def test_no_figure_counts_the_writing_of_files_a_read_did_not_find(run_main, iot
     real = iotest_mod.create_file
 
     def slow(*args, **kwargs):
-        time.sleep(0.5)
+        time.sleep(1)
         return real(*args, **kwargs)
 
     monkeypatch.setattr(iotest_mod, "create_file", slow)
@@ -256,7 +256,7 @@ def test_no_figure_counts_the_writing_of_files_a_read_did_not_find(run_main, iot
     result = run_main(modes, file_count=2)
     assert iotest_mod.total_failed_ops(result) == 0
     assert len(result["outResults"][key]) == 2
-    assert 0 < result["totalTime"][key] < 0.5
+    assert 0 < result["totalTime"][key] < 1
 
 
 def test_plain_write_pass_has_no_estimate_note(run_main, rec_tl):

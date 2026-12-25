@@ -74,13 +74,15 @@ def waiting_run(tmp_path):
     for proc, pids in started:
         if proc.poll() is None:
             proc.kill()
-        proc.communicate()
+            proc.wait()
         # what a failed test left: its own processes, by the pids taken above
         for pid in pids & set(process_table()):
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+        proc.stdout.close()
+        proc.stderr.close()
 
 
 def all_gone(pids, seconds=20):
