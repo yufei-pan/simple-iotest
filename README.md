@@ -213,7 +213,7 @@ Nothing needs doing: the options, test files, CSV columns, JSON fields and timel
 | `read` of `simultaneous`: sync bandwidth, IOPS and `IO time %` | its readers were done before its writers | too low by the ratio of the two times, however large: a tenth of the true figure when the writers took ten times as long | 3.66.0 |
 | `read`, `random_read` and `random_write`: the same three | the run had to write files first: a new directory, another `-fs` or `-fc`, a larger `-pc` than the write before it, or `read` after `comprehensive` | too low, with no limit: the writes counted as part of the pass (half the true figure when they took as long as the reads) | every version |
 | `read` and `random_read`: call bandwidth and IOPS, latencies | the same | too good: each file was read right after it was written, partly from memory (13 times on one disk) | every version |
-| every mode's sync figures | passes that take well under a second | too low: the workers' exit counted, about 5 ms a pass with 4 processes and more with more. A default `meta` came out 3 to 21 times too low | every version (`meta`: 3.70.0) |
+| every mode's sync figures | passes that take well under a second | too low: the workers' exit counted, with 4 processes 3 ms a pass on an idle machine and 40 ms on a busy one. `meta` with the default 50 files came out 3 to 25 times too low | every version (`meta`: 3.70.0) |
 
 Reads can also have come from memory, and still can, on NFS, SMB, ZFS before OpenZFS 2.4 and FUSE filesystems (mergerfs among them): iotest now says so.
 
