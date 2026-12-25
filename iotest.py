@@ -524,10 +524,11 @@ def int_to_color(n, brightness_threshold=500):
 OP_NAMES = ('write', 'read', 'move', 'stat', 'index', 'create', 'unlink')
 OP_CODES = {op: code for code, op in enumerate(OP_NAMES)}
 
-def results_record(samples, kinds=None):
+def results_record(samples, kinds=None, ended=None):
 	# one worker's results of one pass, handed to the parent as one compact record: the durations as the
-	# bytes of an array('d'), a failed op's as NaN with its error text in errors, and each op's kind (an
-	# OP_CODES byte) when the pass mixes them. Built after the last op, from the list the ops appended to
+	# bytes of an array('d'), a failed op's as NaN with its error text in errors, each op's kind (an
+	# OP_CODES byte) when the pass mixes them, and when the worker was done with its last op, in seconds from
+	# the pass's start. Built after the last op, from the list the ops appended to
 	try:
 		durations = array.array('d', samples)
 		errors = {}
@@ -535,14 +536,19 @@ def results_record(samples, kinds=None):
 		# some op failed: op_time() gave its error text
 		errors = {position: sample for position, sample in enumerate(samples) if isinstance(sample, str)}
 		durations = array.array('d', (math.nan if isinstance(sample, str) else sample for sample in samples))
-	return (durations.tobytes(), None if kinds is None else bytes(kinds), errors)
+	return (durations.tobytes(), None if kinds is None else bytes(kinds), errors, ended)
+
+def pass_time(records):
+	# a pass's wall time (a role's, in a simultaneous pass): until the last of its workers was done with its last
+	# op, by the workers' own records, so neither the other role nor the workers' exit counts. None without records
+	return max((ended for _, _, _, ended in records), default=None)
 
 def result_samples(records, kind=None, every=1, offset=0):
 	# the records' ops in arrival order as op_time() gave them (the duration, or the error text of a failed
 	# op): all of them, every n-th from offset (comprehensive's write, move, stat and read of each file),
 	# or those of one kind (random). Only the selected ops are converted, so taking a pass key by key
 	# converts each duration once
-	for durations, kinds, errors in records:
+	for durations, kinds, errors, _ in records:
 		durations = memoryview(durations).cast('d')
 		if kind is None:
 			samples = durations[offset::every].tolist()
@@ -741,6 +747,7 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 			local_kinds.append(OP_CODES[op])
 		if verbose:
 			log_op(file_index, file_name, f"{OP_VERBS[op]}\t{format_op(op_duration)}")
+	ended = time.perf_counter() - thread_start_time
 	if mode == 'meta_unlink':
 		remove_meta_dir(work_dir)
 	log(f'Worker {counter} finished.')
@@ -748,7 +755,7 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 		# one record per worker and pass, so the manager sees one append, not one per op. Before the results:
 		# a worker that fails after its results arrived would also count as dead, every op failed on top
 		timeline.append(local_timeline.record())
-	results.append(results_record(local_results, local_kinds))
+	results.append(results_record(local_results, local_kinds, ended))
 
 # worker directories are named by the counter at this width whatever the process count, so a run at another
 # count uses the same workers' files: a smaller count is the first workers of a larger one
@@ -1804,21 +1811,16 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 							role_late, False, pass_timeline, block_size, verify, run_id)) for counter in range(count)]
 					write_processes = role_workers('write', write_count, write_results, write_late)
 					read_processes = role_workers('read', read_count, read_results, read_late)
-					totalStartTime = own_clock(thread_start_time)
 					start_processes(write_processes + read_processes)
-					for p in write_processes:
+					for p in write_processes + read_processes:
 						p.join()
-					write_sync_time = time.perf_counter() - totalStartTime
-					for p in read_processes:
-						p.join()
-					read_sync_time = time.perf_counter() - totalStartTime
 					# one bulk fetch per list: iterating a proxy costs a round trip per item
 					write_results, read_results = write_results[:], read_results[:]
 					write_late, read_late = write_late[:], read_late[:]
 					add_key(keys, 'write', itertools.chain(result_samples(write_results), dead_worker_errors(write_processes, file_count)),
-						write_count, write_sync_time, write_late)
+						write_count, pass_time(write_results), write_late)
 					add_key(keys, 'read', itertools.chain(result_samples(read_results), dead_worker_errors(read_processes, file_count)),
-						read_count, read_sync_time, read_late)
+						read_count, pass_time(read_results), read_late)
 					collect_timeline(timeline_passes, pass_timeline, pass_index, mode)
 					warn_late_starts(tl, 'simultaneous', write_late + read_late, process_count)
 				finally:
@@ -1841,15 +1843,14 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 				counter = worker_counter_name(counter)
 				p = Process(target=worker, args=(file_count, file_size, assigned_directory, results, mode, counter, quiet, zeros, thread_start_time, unique, recreates, late, json_to_stdout, pass_timeline, block_size, verify))
 				processes.append(p)
-			totalStartTime = own_clock(thread_start_time)
 			start_processes(processes)
 			for p in processes:
 				p.join()
-			totalEndTime = time.perf_counter() - totalStartTime
 			dead_errors = dead_worker_errors(processes, file_count)
 			processes.clear()
 			# one bulk fetch per list: iterating a proxy costs a round trip per item
 			results, late = results[:], late[:]
+			total_time = pass_time(results)
 			collect_timeline(timeline_passes, pass_timeline, pass_index, 'meta' if mode.startswith('meta_') else mode)
 			if mode == 'comprehensive':
 				# a worker's record holds each file's write, move, stat and read in turn
@@ -1858,16 +1859,16 @@ def run_iotest(options, tl=None, tuning_attempt=False, simultaneous_write_count=
 				# the pass's wall time, split across the four by their share of op time
 				sums = [sum(record['times']) for record in records]
 				for record, part in zip(records, sums):
-					record['total_time'] = totalEndTime * (part / sum(sums)) if sum(sums) > 0 else totalEndTime
+					record['total_time'] = total_time * (part / sum(sums)) if sum(sums) > 0 else total_time
 			elif mode == 'random':
 				# each op's kind is in its worker's record; dead workers never reported, so their kind is unknown
 				for kind in ('write', 'read'):
-					if any(OP_CODES[kind] in kinds for _, kinds, _ in results):
-						add_key(keys, 'random_' + kind, result_samples(results, kind=OP_CODES[kind]), process_count, totalEndTime, late)
+					if any(OP_CODES[kind] in kinds for _, kinds, _, _ in results):
+						add_key(keys, 'random_' + kind, result_samples(results, kind=OP_CODES[kind]), process_count, total_time, late)
 				if dead_errors:
-					add_key(keys, 'random', dead_errors, process_count, totalEndTime, late)
+					add_key(keys, 'random', dead_errors, process_count, total_time, late)
 			else:
-				add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, totalEndTime, late)
+				add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, total_time, late)
 			warn_late_starts(tl, mode, late, process_count)
 	report_errors = []
 	writes_reports = not options.no_report and bool(keys)

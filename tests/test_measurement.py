@@ -1,6 +1,7 @@
 import os
 import re
 import tracemalloc
+import time
 import types
 
 import pytest
@@ -184,27 +185,59 @@ def test_comprehensive_sections_carry_the_estimate_note(run_main, rec_tl):
     assert note + "\n" + "-" * 80 in text
 
 
+@pytest.mark.patches_workers
 def test_comprehensive_splits_the_pass_time_by_op_time(run_main, iotest_mod, monkeypatch):
-    # write, move, stat and read share the pass's wall time in proportion to their op time. The parent's clock jumps
-    # 1000 s once a pass's workers have been started, so the wall time is 1000 s plus what the pass really took,
-    # which is less than the whole run took
-    real_start, real_perf, jump = iotest_mod.start_processes, iotest_mod.time.perf_counter, [0]
-    monkeypatch.setattr(iotest_mod.time, "perf_counter", lambda: real_perf() + jump[0])
-
-    def start(processes):
-        real_start(processes)
-        jump[0] += 1000
-
-    monkeypatch.setattr(iotest_mod, "start_processes", start)
-    began = real_perf()
+    # write, move, stat and read share the pass's wall time in proportion to their op time: the worker says that it
+    # was done 1000 s after the pass's start
+    real = iotest_mod.results_record
+    monkeypatch.setattr(iotest_mod, "results_record", lambda samples, kinds=None, ended=None: real(samples, kinds, 1000.0))
     result = run_main(["comprehensive"], file_count=4)
-    run_time = real_perf() - began
     keys = ("write", "move", "stat", "read")
     op_time = {key: sum(result["outResults"][key]) for key in keys}
-    pass_time = sum(result["totalTime"][key] for key in keys)
-    assert 1000 <= pass_time <= 1000 + run_time
     for key in keys:
-        assert result["totalTime"][key] == pytest.approx(pass_time * op_time[key] / sum(op_time.values()))
+        assert result["totalTime"][key] == pytest.approx(1000 * op_time[key] / sum(op_time.values()))
+
+
+@pytest.mark.patches_workers
+@pytest.mark.parametrize("slow,fast", [("write", "read"), ("read", "write")])
+def test_each_simultaneous_role_is_timed_to_its_own_last_op(run_main, iotest_mod, monkeypatch, slow, fast):
+    # the writers' files take far longer than the readers' (or the other way round): the sync figures of the role
+    # that is done first are over its own time, not over the other's
+    helper = {"write": "create_file", "read": "read_file"}[slow]
+    real = getattr(iotest_mod, helper)
+
+    def slowed(file_name, *args, **kwargs):
+        if os.path.basename(file_name).startswith(slow):
+            time.sleep(0.5)
+        return real(file_name, *args, **kwargs)
+
+    result = run_main(["simultaneous"], process_count=2, file_count=1)
+    assert iotest_mod.total_failed_ops(result) == 0
+    monkeypatch.setattr(iotest_mod, helper, slowed)
+    result = run_main(["simultaneous"], process_count=2, file_count=4)
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert result["totalTime"][slow] >= 2
+    assert result["totalTime"][fast] < 1
+
+
+@pytest.mark.patches_workers
+@pytest.mark.parametrize("modes,process_count", [(["write", "read", "random", "index"], 1), (["comprehensive"], 1),
+                                                 (["meta"], 1), (["simultaneous"], 2)])
+def test_what_a_worker_does_after_its_last_op_is_not_in_the_pass_time(run_main, iotest_mod, monkeypatch, modes, process_count):
+    # handing the results over and leaving take time too (more on a busy host): no figure counts it
+    real = iotest_mod.worker
+
+    def worker(*args, **kwargs):
+        real(*args, **kwargs)
+        time.sleep(1)
+
+    monkeypatch.setattr(iotest_mod, "worker", worker)
+    result = run_main(modes, process_count=process_count, file_count=2)
+    assert iotest_mod.total_failed_ops(result) == 0
+    # comprehensive's four keys share one pass's time
+    times = result["totalTime"]
+    longest = sum(times.values()) if modes == ["comprehensive"] else max(times.values())
+    assert 0 < longest < 0.9
 
 
 def test_plain_write_pass_has_no_estimate_note(run_main, rec_tl):
