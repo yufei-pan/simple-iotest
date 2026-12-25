@@ -364,12 +364,19 @@ class WorkFolder:
 			raise
 
 	def step_into(self, name, make):
-		if make:
+		def open_it():
+			return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+		try:
+			inner = open_it()
+		except FileNotFoundError:
+			if not make:
+				raise
 			try:
 				os.mkdir(name, dir_fd=self.fd)
 			except FileExistsError:
+				# another worker made it meanwhile (the one tree of a simultaneous run)
 				pass
-		inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+			inner = open_it()
 		self.close()
 		self.fd = inner
 
@@ -1009,9 +1016,10 @@ def note_worker_run(process_count):
 def run_file_names(folder, file_count):
 	# what a plain worker's folder has of a run of file_count files: temp_<i>.bin, and the one that a stopped
 	# comprehensive or index pass was at, temp_<i>.bin.moved or the folder temp_<i>.bin.index
-	matches = [re.fullmatch(r'temp_([0-9]+)\.bin(\.moved|\.index)?', name) for name in folder.names()]
-	return [match.group() for match in matches
-		if match and len(match.group(1)) == len(str(file_count)) and 1 <= int(match.group(1)) <= file_count]
+	for name in folder.names():
+		match = re.fullmatch(r'temp_([0-9]+)\.bin(\.moved|\.index)?', name)
+		if match and len(match.group(1)) == len(str(file_count)) and 1 <= int(match.group(1)) <= file_count:
+			yield name
 
 def cleanup_worker_files(directories, process_count, file_count):
 	# remove only the run's files, then their worker dirs if now empty
@@ -1046,17 +1054,16 @@ def leftover_hint(directories, worker_count, file_count):
 		work_dir = os.path.join(directory, counter_name)
 		try:
 			with WorkFolder(directory, work_dir) as folder:
-				names = run_file_names(folder, file_count)
+				for name in run_file_names(folder, file_count):
+					try:
+						st = os.stat(os.path.join(work_dir, name))
+					except OSError:
+						continue
+					if stat.S_ISREG(st.st_mode):
+						count += 1
+						total += st.st_size
 		except OSError:
 			continue
-		for name in names:
-			try:
-				st = os.stat(os.path.join(work_dir, name))
-			except OSError:
-				continue
-			if stat.S_ISREG(st.st_mode):
-				count += 1
-				total += st.st_size
 	if not count:
 		return None
 	return (f"Left {count} test files ({format_bytes(total)}B) in {', '.join(directories)}; "
@@ -1806,7 +1813,7 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
 	missing = [counter for counter, (_, wrong) in enumerate(scan or []) if wrong]
 	# a layout pass counts too: with -bs its workers hold more than the readers after it
-	process_memory = memory_per_process(modes + ['layout'] if missing else modes, buffer_size, file_count,
+	process_memory = memory_per_process([*modes, 'layout'] if missing else modes, buffer_size, file_count,
 		options.timeline, read_size)
 	estimatedTotalMemory = process_memory * process_count
 	if modes == ['benchmark']:
@@ -2348,7 +2355,7 @@ def climain():
 	parser.add_argument("-bs","--block_size", type=size_arg, help="Write and read each file in calls of this size instead of the whole file in one call (default): each worker reads into one buffer of this size and writes from a pool of 16 MiB of test data and one block (or the file size), so the file does not repeat within any 16 MiB. Same units as -fs", default=None)
 	parser.add_argument("-fc","--file_count", type=positive_int, help="Number of files to create and read per process (default:50)",default=None)
 	parser.add_argument("-t",'-pc',"--process_count", type=positive_int, help="Number of processes to run concurrently (default:36)", default=None)
-	parser.add_argument("-ts","--total_size", type=size_arg, help="Total size target. If -fs/-fc/-pc is omitted, auto-calculate one missing arg to fit this total size.")
+	parser.add_argument("-ts","--total_size", type=size_arg, help="Total size target. What is omitted of -fc, -fs and -pc is calculated to fit it, in that order and only as far as needed.")
 	parser.add_argument('-d',"--directory", action='append', type=str, help="Directory to put the files in. Repeat -d to round-robin workers across directories (default:<pwd>)", default=None)
 	parser.add_argument('-ld',"--log_directory", type=str, help="Directory to put the log files in (default:/var/log/)", default='/var/log/')
 	parser.add_argument("mode", nargs='*', type=str, help="""The mode the script will operate in (default: write / w).

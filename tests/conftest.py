@@ -72,6 +72,22 @@ def run_files(iotest_mod):
 
 
 @pytest.fixture
+def spy_processes(iotest_mod, monkeypatch):
+    # calls spy(target, args) for every process a run makes. The class itself stays in place: workers that are not
+    # forked are handed over by its name
+    def _spy(spy):
+        real = iotest_mod.Process.__init__
+
+        def init(self, target, args):
+            spy(target, args)
+            real(self, target=target, args=args)
+
+        monkeypatch.setattr(iotest_mod.Process, "__init__", init)
+
+    return _spy
+
+
+@pytest.fixture
 def make_tl(tmp_path):
     def _make(**kwargs):
         kwargs.setdefault("systemLogFileDir", str(tmp_path / "logs"))

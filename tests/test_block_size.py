@@ -175,6 +175,7 @@ def test_no_pool_size_of_a_file_larger_than_the_pool_compresses(iotest_mod, tmp_
     data = {}
     for bs in (None, block_size):
         d = tmp_path / str(bs)
+        d.mkdir()
         iotest_mod.worker(1, file_size, str(d), [], "write", "0000", True, False, 0, unique, block_size=bs)
         data[bs] = (d / "0000" / "temp_1.bin").read_bytes()
         assert len(data[bs]) == file_size
@@ -373,7 +374,7 @@ def test_whole_file_stamping_stays_before_the_timed_write(iotest_mod, tmp_path, 
 @pytest.mark.parametrize("mode", ["write", "read", "random", "comprehensive"])
 def test_workers_hold_a_chunk_pool_and_block_sized_read_buffers(iotest_mod, work_dir, monkeypatch, mode):
     shrink_pool(iotest_mod, monkeypatch)
-    if mode == "read":
+    if mode in ("read", "random"):
         iotest_mod.worker(2, 8 * MiB, str(work_dir), [], "write", "0", True, True, 0)
     results = []
     # a whole-file buffer alone would be 8 MiB (comprehensive and random hold two); the chunk pool, shrunk to 1 MiB
@@ -487,7 +488,11 @@ class InlineProcess:
     def join(self):
         pass
 
+    def is_alive(self):
+        return False
 
+
+@pytest.mark.patches_workers
 @pytest.mark.parametrize("file_size,block_size,size,size_text", [
     (8192, 1024, 8192, "8.00 KiB chunk pools"), (4 * MiB, 1024, MiB + 1024, "1.00 MiB chunk pools"),
     (8192, None, 8192, "8.00 KiB files"), (8192, 16384, 8192, "8.00 KiB files")])

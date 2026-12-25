@@ -76,6 +76,8 @@ def test_a_repeated_key_is_renamed_with_all_its_figures(iotest_mod):
 
 def test_worker_hands_over_one_results_record(iotest_mod, work_dir):
     results = []
+    # a random pass reads files that a layout pass before it has written
+    iotest_mod.layout_worker(3, 1024, str(work_dir), None, "0", True, True)
     iotest_mod.worker(3, 1024, str(work_dir), results, "random", "0", True, True, 0)
     (record,) = results
     durations, kinds, errors, ended = record

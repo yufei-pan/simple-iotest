@@ -366,7 +366,7 @@ QUIET_MODES = ["write", "read", "random", "comprehensive", "index", "meta_create
 @pytest.mark.parametrize("mode", QUIET_MODES)
 def test_quiet_workers_build_no_per_op_log_line(iotest_mod, work_dir, monkeypatch, mode):
     # with -q (the default) a log line per op costs about as much as a fast metadata op, inside the timed pass
-    if mode == "read":
+    if mode in ("read", "random"):
         iotest_mod.worker(3, 1024, str(work_dir), [], "write", "0000", True, True, 0)
     monkeypatch.setattr(iotest_mod, "format_op", lambda *a: pytest.fail("a log line was built"))
     results = []

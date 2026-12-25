@@ -105,33 +105,30 @@ def test_json_options_say_whether_the_timeline_was_on(run_main, rec_tl, tmp_path
     assert json.loads(path.read_text())["options"]["timeline"] is True
 
 
-def spy_worker_sinks(iotest_mod, monkeypatch):
+def spy_worker_sinks(iotest_mod, spy_processes):
     # the timeline argument each worker process is started with, by worker function
     sinks = []
-    real = iotest_mod.Process
 
-    def spy(*args, **kwargs):
-        target = kwargs["target"]
+    def spy(target, args):
         if target is iotest_mod.worker:
-            bound = inspect.signature(target).bind(*kwargs["args"])
+            bound = inspect.signature(target).bind(*args)
             sinks.append((target.__name__, bound.arguments.get("timeline")))
-        return real(*args, **kwargs)
 
-    monkeypatch.setattr(iotest_mod, "Process", spy)
+    spy_processes(spy)
     return sinks
 
 
 @pytest.mark.parametrize("timeline", [False, True])
-def test_workers_get_a_timeline_sink_only_with_timeline(run_main, iotest_mod, monkeypatch, rec_tl, timeline):
-    sinks = spy_worker_sinks(iotest_mod, monkeypatch)
+def test_workers_get_a_timeline_sink_only_with_timeline(run_main, iotest_mod, spy_processes, rec_tl, timeline):
+    sinks = spy_worker_sinks(iotest_mod, spy_processes)
     run_main(["write", "simultaneous", "meta"], process_count=2, tl=rec_tl, no_report=False, timeline=timeline)
     # write 2 + simultaneous 1 + 1 + meta 3 x 2
     assert len(sinks) == 10
     assert all((sink is not None) == timeline for _, sink in sinks)
 
 
-def test_tuning_attempts_record_no_timeline_but_the_final_run_does(iotest_mod, work_dir, rec_tl, monkeypatch):
-    sinks = spy_worker_sinks(iotest_mod, monkeypatch)
+def test_tuning_attempts_record_no_timeline_but_the_final_run_does(iotest_mod, work_dir, rec_tl, spy_processes):
+    sinks = spy_worker_sinks(iotest_mod, spy_processes)
     # pc=2 with a 1 B/s target: an attempt at 2, one at 1, then the final run at 1, which -nr does not skip
     # because the timeline asks for a file
     options = iotest_mod.RunOptions(file_size=1024, file_count=1, process_count=2, directories=str(work_dir),

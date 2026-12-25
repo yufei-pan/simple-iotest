@@ -318,20 +318,18 @@ def test_memory_guard_counts_the_ops_of_a_meta_run(run_main, iotest_mod, monkeyp
     assert "Reducing the number of processes to 2" in rec_tl.printed
 
 
-def spy_passes(iotest_mod, monkeypatch):
+def spy_passes(iotest_mod, spy_processes):
     # the workers started, pass by pass: (what they do, which of them)
     seen = []
-    real = iotest_mod.Process
 
-    def process(target, args):
+    def spy(target, args):
         if target in (iotest_mod.worker, iotest_mod.layout_worker):
             what, counter = (args[4], args[5]) if target is iotest_mod.worker else ("layout", args[4])
             if not seen or seen[-1][0] != what or counter in seen[-1][1]:
                 seen.append((what, []))
             seen[-1][1].append(counter)
-        return real(target=target, args=args)
 
-    monkeypatch.setattr(iotest_mod, "Process", process)
+    spy_processes(spy)
     return seen
 
 
@@ -361,10 +359,10 @@ BOTH = ["0000", "0001"]
         (["comprehensive"], {}),
     ],
 )
-def test_only_what_a_reading_pass_would_not_find_is_laid_out(run_main, iotest_mod, work_dir, monkeypatch, modes, layout_before):
+def test_only_what_a_reading_pass_would_not_find_is_laid_out(run_main, iotest_mod, work_dir, spy_processes, modes, layout_before):
     run_main(["write"], process_count=2, file_count=2)
     (work_dir / "0001" / "temp_2.bin").unlink()
-    seen = spy_passes(iotest_mod, monkeypatch)
+    seen = spy_passes(iotest_mod, spy_processes)
     result = run_main(modes, process_count=2, file_count=2)
     assert iotest_mod.total_failed_ops(result) == 0
     expected = []
@@ -375,14 +373,14 @@ def test_only_what_a_reading_pass_would_not_find_is_laid_out(run_main, iotest_mo
     assert seen == expected
 
 
-def test_only_missing_and_wrong_size_files_are_written_for_a_read(run_main, iotest_mod, work_dir, monkeypatch):
+def test_only_missing_and_wrong_size_files_are_written_for_a_read(run_main, iotest_mod, work_dir, spy_processes):
     run_main(["write"], process_count=4, file_count=2)
     (work_dir / "0001" / "temp_2.bin").unlink()
     (work_dir / "0003" / "temp_1.bin").write_bytes(b"short")
     before = {p: p.stat().st_mtime_ns for p in work_dir.rglob("temp_*.bin")}
     del before[work_dir / "0003" / "temp_1.bin"]
     assert len(before) == 6
-    seen = spy_passes(iotest_mod, monkeypatch)
+    seen = spy_passes(iotest_mod, spy_processes)
     result = run_main(["read"], process_count=4, file_count=2)
     assert iotest_mod.total_failed_ops(result) == 0
     assert seen == [("layout", ["0001", "0003"]), ("read", ["0000", "0001", "0002", "0003"])]
