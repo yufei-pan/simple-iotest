@@ -2304,16 +2304,23 @@ def climain():
 		if file_size_specified and file_count_specified and process_count_specified:
 			tl.teelog("Warning | iotest: -ts/--total_size is ignored because -fs, -fc, and -pc/-t are all explicitly set.", level='warning')
 		else:
-			# -fs, -fc, -pc and -ts are each at least 1
-			if not file_count_specified:
-				args.file_count = max(total_size // (args.file_size * args.process_count), 1)
-				tl.teelog(f"Adjusted -fc to {args.file_count} to fit total_size {format_bytes(total_size)}B", level='info')
-			elif not file_size_specified:
-				args.file_size = max(total_size // (args.file_count * args.process_count), 1)
-				tl.teelog(f"Adjusted -fs to {format_bytes(args.file_size)}B to fit total_size {format_bytes(total_size)}B", level='info')
-			elif not process_count_specified:
-				args.process_count = max(total_size // (args.file_size * args.file_count), 1)
-				tl.teelog(f"Adjusted -t/-pc to {args.process_count} to fit total_size {format_bytes(total_size)}B", level='info')
+			# the first of these that was not given is worked out from the other two; when even 1 of it is too much, the
+			# next one is too. -fs, -fc, -pc and -ts are each at least 1
+			for given, name, option in ((file_count_specified, 'file_count', '-fc'), (file_size_specified, 'file_size', '-fs'),
+					(process_count_specified, 'process_count', '-t/-pc')):
+				if given:
+					continue
+				size_of_one = args.file_count * args.file_size * args.process_count // getattr(args, name)
+				value = max(total_size // size_of_one, 1)
+				setattr(args, name, value)
+				value_text = f'{format_bytes(value)}B' if name == 'file_size' else value
+				tl.teelog(f"Adjusted {option} to {value_text} to fit total_size {format_bytes(total_size)}B", level='info')
+				if size_of_one <= total_size:
+					break
+			else:
+				planned = args.file_count * args.file_size * args.process_count
+				tl.teelog(f"Warning | iotest: with the settings given this run takes at least {format_bytes(planned)}B, "
+					f"more than total_size {format_bytes(total_size)}B", level='warning')
 	# after -ts, which can set the file size
 	if args.verify and args.file_size < 28:
 		parser.error(f"--verify requires a file size of at least 28 bytes, got {args.file_size}")
