@@ -121,13 +121,14 @@ def test_no_such_note_where_the_cache_is_dropped_or_nothing_is_read(run_main, io
     assert not any(FROM_MEMORY in m for m in rec_tl.messages)
 
 
-@pytest.mark.parametrize("fstype,warns", [("nfs4", True), ("cifs", True), ("xfs", False)])
-def test_reads_from_a_server_say_that_it_can_answer_from_its_memory(iotest_mod, fstype, warns):
-    lines = [ROOT, mountinfo_line("/mnt/nas", fstype, "server:/export")]
+@pytest.mark.parametrize("fstype,reason", [("nfs4", "whose server can answer reads from its memory"),
+                                           ("cifs", "whose server can answer reads from its memory"),
+                                           ("fuse.mergerfs", "whose own program can answer reads from memory"),
+                                           ("fuseblk", "whose own program can answer reads from memory"), ("xfs", None)])
+def test_reads_that_a_server_or_a_fuse_program_can_answer_from_memory_say_so(iotest_mod, fstype, reason):
+    lines = [ROOT, mountinfo_line("/mnt/nas", fstype, "pool")]
     warning = iotest_mod.cache_warning("/mnt/nas/run1", lines)
-    assert (warning is not None) == warns
-    if warns:
-        assert "is on %s (server:/export), whose server can answer reads from its memory" % fstype in warning
+    assert warning == (None if reason is None else f"Warning! /mnt/nas/run1 is on {fstype} (pool), {reason}. {FROM_MEMORY}")
 
 
 @pytest.mark.parametrize("version,drops", [("2.4.0-1", True), ("2.4.4-pve1", True), ("3.0.1", True), ("2.10.0", True), ("2.3.9-1", False),

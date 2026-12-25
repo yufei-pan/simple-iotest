@@ -1548,6 +1548,10 @@ def cache_warning(directory, mountinfo_lines):
 		reason = f"is on {fstype} ({source}), whose server can answer reads from its memory"
 	elif fstype == 'zfs' and not zfs_drops_its_cache():
 		reason = f"is on ZFS ({source}), which can answer reads from its own cache in memory (dropped before a read only from OpenZFS 2.4)"
+	elif fstype.startswith('fuse'):
+		# the pages iotest drops are those of the FUSE file; mergerfs's own reads leave the real file's in memory (all
+		# 20 MiB of one were still there after the drop, 2026-12-24)
+		reason = f"is on {fstype} ({source}), whose own program can answer reads from memory"
 	else:
 		return None
 	return f"Warning! {directory} {reason}. To measure the disks, read more than that memory holds (-ts)."
