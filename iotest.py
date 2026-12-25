@@ -3,6 +3,7 @@ import argparse
 import array
 import csv
 import datetime
+import errno
 import functools
 import hashlib
 import heapq
@@ -338,8 +339,9 @@ def make_file_content(file_size, zeros, unique):
 		return bytearray(file_size) if unique else b'\x00' * file_size
 	return almost_urandom(file_size)
 
-# A test file is always a file of its own, in a folder of its own: iotest makes each one new and never writes through
-# a link. The same goes for the result files in -d
+# A test file is always a file of its own, in a folder of its own: iotest writes to a regular file that has no other
+# name, in the worker's own folder, and puts a new file in the place of anything else. The same goes for the result
+# files in -d
 class WorkFolder:
 	# a worker's directory below one of the -d directories, held open: what is made or removed in it goes by plain names
 	# in the open folder. Each folder on the way is opened in the one above it, and one that is a link is an error. Windows
@@ -401,18 +403,36 @@ class WorkFolder:
 		except OSError:
 			pass
 
+# not on Windows. O_NONBLOCK is for the open() alone: one of a pipe that nobody reads would wait
+OWN_FILE_FLAGS = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+
 def own_file_opener(folder, path, flags):
-	# for open(path, 'w', opener=...), with folder a WorkFolder that path is in, or None: the file is always new, in
-	# place of whatever has its name
+	# for open(path, 'w', opener=...), with folder a WorkFolder that path is in, or None. A file that is there is emptied
+	# and written again, as open() does, so a rewrite costs what it always did
 	dir_fd = None if folder is None else folder.fd
 	name = path if dir_fd is None else os.path.basename(path)
-	flags |= os.O_EXCL
+	flags = flags & ~os.O_TRUNC | OWN_FILE_FLAGS
+	def open_it(flags):
+		fd = os.open(name, flags, 0o666, dir_fd=dir_fd)
+		if os.name == 'posix':
+			os.set_blocking(fd, True)
+		return fd
 	try:
 		try:
-			return os.open(name, flags, 0o666, dir_fd=dir_fd)
-		except FileExistsError:
-			os.unlink(name, dir_fd=dir_fd)
-			return os.open(name, flags, 0o666, dir_fd=dir_fd)
+			fd = open_it(flags)
+		except OSError as e:
+			# a link, or a pipe
+			if e.errno not in (errno.ELOOP, errno.ENXIO):
+				raise
+		else:
+			found = os.fstat(fd)
+			if stat.S_ISREG(found.st_mode) and found.st_nlink <= 1:
+				if found.st_size:
+					os.ftruncate(fd, 0)
+				return fd
+			os.close(fd)
+		os.unlink(name, dir_fd=dir_fd)
+		return open_it(flags | os.O_EXCL)
 	except OSError as e:
 		# the whole path in the error text, not the name in the folder
 		e.filename = path

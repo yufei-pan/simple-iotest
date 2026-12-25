@@ -55,6 +55,27 @@ def test_a_test_file_is_always_a_file_of_its_own(run_main, iotest_mod, work_dir,
     assert_own(work_dir / "0000" / "temp_2.bin", 1024)
 
 
+@pytest.mark.parametrize("modes", [["write"], ["read"]])
+def test_a_pipe_in_the_place_of_a_test_file_is_replaced(run_main, iotest_mod, work_dir, modes):
+    path = work_dir / "0000" / "temp_1.bin"
+    path.parent.mkdir()
+    os.mkfifo(str(path))
+    result = run_main(modes)
+    assert iotest_mod.total_failed_ops(result) == 0
+    assert_own(path, 1024)
+
+
+def test_a_rewrite_uses_the_file_that_is_there(run_main, work_dir):
+    # as every version did: taking it away and making a new one would cost the sync figures of small files
+    run_main(["write"], file_count=2, file_size=2048)
+    files = [work_dir / "0000" / name for name in ("temp_1.bin", "temp_2.bin")]
+    before = [p.stat().st_ino for p in files]
+    run_main(["write"], file_count=2, zeros=False)
+    assert [p.stat().st_ino for p in files] == before
+    for path in files:
+        assert_own(path, 1024)
+
+
 @pytest.mark.parametrize("kind", ["symlink", "hard link", "dangling symlink"])
 def test_a_comprehensive_and_a_simultaneous_run_make_files_of_their_own(run_main, iotest_mod, work_dir, other, kind):
     put(kind, work_dir / "0000" / "temp_1.bin", other / "file")

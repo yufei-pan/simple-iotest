@@ -80,8 +80,8 @@ def test_tuning_attempt_readers_find_the_layout_of_a_larger_count(iotest_mod, wo
     assert sorted(p.name for p in simul.iterdir()) == [f"worker_{c:04d}" for c in range(11)]
 
 
-# what writing where a directory is raises: elsewhere than on Linux it is refused as a permission error
-BLOCKED_ERROR = "IsADirectoryError" if sys.platform == "linux" else "PermissionError"
+# what writing to a directory raises: Windows refuses it as a permission error
+BLOCKED_ERROR = "PermissionError" if sys.platform == "win32" else "IsADirectoryError"
 
 
 def block_layout(iotest_mod, work_dir, run_id, counters, name="read_1.bin"):
