@@ -69,7 +69,7 @@ def test_chunked_unique_files_keep_their_size_and_never_repeat_a_block(iotest_mo
         monkeypatch.setattr(iotest_mod, "numpy_available", use_numpy)
         d = tmp_path / str(use_numpy)
         d.mkdir()
-        iotest_mod.worker(2, file_size, str(d), [], "write", "0000", True, zeros, 0, True, block_size=block_size)
+        iotest_mod.worker(2, file_size, str(d), "write", "0000", True, zeros, 0, True, block_size=block_size)
         files = worker_files(d)
         assert [len(data) for data in files] == [file_size, file_size]
         assert all_unique(*files)
@@ -176,7 +176,7 @@ def test_no_pool_size_of_a_file_larger_than_the_pool_compresses(iotest_mod, tmp_
     for bs in (None, block_size):
         d = tmp_path / str(bs)
         d.mkdir()
-        iotest_mod.worker(1, file_size, str(d), [], "write", "0000", True, False, 0, unique, block_size=bs)
+        iotest_mod.worker(1, file_size, str(d), "write", "0000", True, False, 0, unique, block_size=bs)
         data[bs] = (d / "0000" / "temp_1.bin").read_bytes()
         assert len(data[bs]) == file_size
     for start in (0, 1 * MiB, 1536 * KiB + 777, 3 * MiB):
@@ -375,12 +375,12 @@ def test_whole_file_stamping_stays_before_the_timed_write(iotest_mod, tmp_path, 
 def test_workers_hold_a_chunk_pool_and_block_sized_read_buffers(iotest_mod, work_dir, monkeypatch, mode):
     shrink_pool(iotest_mod, monkeypatch)
     if mode in ("read", "random"):
-        iotest_mod.worker(2, 8 * MiB, str(work_dir), [], "write", "0", True, True, 0)
+        iotest_mod.worker(2, 8 * MiB, str(work_dir), "write", "0", True, True, 0)
     results = []
     # a whole-file buffer alone would be 8 MiB (comprehensive and random hold two); the chunk pool, shrunk to 1 MiB
     # here, is that and one block, and making it briefly takes up to twice as much again
-    peak = traced_peak(iotest_mod.worker, 2, 8 * MiB, str(work_dir), results, mode, "0", True, False, 0,
-        block_size=64 * KiB)
+    peak = traced_peak(lambda: results.append(iotest_mod.worker(2, 8 * MiB, str(work_dir), mode, "0", True, False, 0,
+        block_size=64 * KiB)[0]))
     samples = worker_samples(iotest_mod, results)
     assert len(samples) == (8 if mode == "comprehensive" else 2)
     assert not [s for s in samples if isinstance(s, str)]
@@ -393,8 +393,8 @@ def test_simultaneous_and_layout_workers_hold_a_chunk_pool_or_a_block_sized_read
         block_size=64 * KiB)]
     for role in ("write", "read"):
         results = []
-        peaks.append(traced_peak(iotest_mod.worker, 2, 8 * MiB, str(work_dir), results, role, "0", True, False, 0,
-            block_size=64 * KiB, simultaneous_run_id="t"))
+        peaks.append(traced_peak(lambda: results.append(iotest_mod.worker(2, 8 * MiB, str(work_dir), role, "0", True, False, 0,
+            block_size=64 * KiB, simultaneous_run_id="t")[0])))
         samples = worker_samples(iotest_mod, results)
         assert len(samples) == 2 and not [s for s in samples if isinstance(s, str)]
     # the layout worker and the writer hold a chunk pool (see above), the reader a block
@@ -476,15 +476,13 @@ def test_memory_estimate_counts_the_chunk_pool_and_the_block_sized_read_buffer(i
 
 class InlineProcess:
     # runs the target in this process, so a test can see what it was called with
-    exitcode = 0
-
     def __init__(self, target, args):
         self.target, self.args = target, args
 
     def start(self):
-        self.target(*self.args)
+        self.result = self.target(*self.args)
 
-    def join(self):
+    def finish(self):
         pass
 
     def is_alive(self):
@@ -499,9 +497,9 @@ def test_generation_benchmark_uses_the_buffer_size(run_main, iotest_mod, rec_tl,
     # at 1024000 B/s, each worker's estimated generation time is its buffer size / 1024000. The benchmark runs
     # here, with a 1 MiB pool, so a 4 MiB file shows it
     shrink_pool(iotest_mod, monkeypatch)
-    def fake_benchmark(file_size, file_count, zeros, results, timeout=5):
+    def fake_benchmark(file_size, file_count, zeros, timeout=5):
         sizes.append(file_size)
-        results.append(1024000)
+        return 1024000
 
     real_process = iotest_mod.Process
 

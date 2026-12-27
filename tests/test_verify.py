@@ -326,10 +326,11 @@ def test_simultaneous_readers_detect_a_flipped_layout_byte(run_main, iotest_mod,
     real = iotest_mod.layout_worker
 
     def corrupting(file_count, file_size, base_directory, run_id, counter, *args, **kwargs):
-        real(file_count, file_size, base_directory, run_id, counter, *args, **kwargs)
+        failures = real(file_count, file_size, base_directory, run_id, counter, *args, **kwargs)
         worker_dir = iotest_mod.simultaneous_worker_dir(base_directory, run_id, counter)
         for name in sorted(os.listdir(worker_dir)):
             flip(Path(worker_dir) / name, 0)
+        return failures
 
     monkeypatch.setattr(iotest_mod, "layout_worker", corrupting)
     result = run_main(["simultaneous"], process_count=2, file_count=2, file_size=1024, verify=True)

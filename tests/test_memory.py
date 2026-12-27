@@ -47,10 +47,8 @@ def test_almost_urandom_chunks_continue_the_stream(iotest_mod, monkeypatch):
 
 def test_generation_benchmark_holds_one_copy(iotest_mod, monkeypatch):
     monkeypatch.setattr(iotest_mod, "GEN_CHUNK", 1 * MiB, raising=False)
-    results = []
     # 3 generations; keeping the previous buffer alive while making the next is 2-3x
-    peak = traced_peak(iotest_mod.benchmarkGenSpeed, 8 * MiB, 3, False, results, 60)
-    assert results
+    peak = traced_peak(iotest_mod.benchmarkGenSpeed, 8 * MiB, 3, False, 60)
     assert peak < 1.5 * 8 * MiB
 
 
@@ -79,7 +77,7 @@ def spy_read_buffers(iotest_mod, monkeypatch):
 @pytest.mark.parametrize("mode", ["read", "comprehensive"])
 def test_worker_reuses_one_read_buffer(iotest_mod, work_dir, monkeypatch, mode):
     seen = spy_read_buffers(iotest_mod, monkeypatch)
-    iotest_mod.worker(3, 4096, str(work_dir), [], mode, "0", True, True, 0)
+    iotest_mod.worker(3, 4096, str(work_dir), mode, "0", True, True, 0)
     assert len(seen) == 3
     assert seen[0] is not None
     assert all(b is seen[0] for b in seen)
@@ -87,7 +85,7 @@ def test_worker_reuses_one_read_buffer(iotest_mod, work_dir, monkeypatch, mode):
 
 def test_simultaneous_reader_reuses_one_read_buffer(iotest_mod, work_dir, monkeypatch):
     seen = spy_read_buffers(iotest_mod, monkeypatch)
-    iotest_mod.worker(3, 4096, str(work_dir), [], "read", "0", True, True, 0, simultaneous_run_id="t")
+    iotest_mod.worker(3, 4096, str(work_dir), "read", "0", True, True, 0, simultaneous_run_id="t")
     assert len(seen) == 3
     assert seen[0] is not None
     assert all(b is seen[0] for b in seen)
@@ -398,13 +396,13 @@ def test_memory_cut_says_nothing_when_the_floor_keeps_the_count(run_main, iotest
 
 
 def test_read_worker_holds_only_its_read_buffer(iotest_mod, work_dir):
-    iotest_mod.worker(2, 4 * MiB, str(work_dir), [], "write", "0", True, True, 0)
-    peak = traced_peak(iotest_mod.worker, 2, 4 * MiB, str(work_dir), [], "read", "0", True, False, 0)
+    iotest_mod.worker(2, 4 * MiB, str(work_dir), "write", "0", True, True, 0)
+    peak = traced_peak(iotest_mod.worker, 2, 4 * MiB, str(work_dir), "read", "0", True, False, 0)
     assert peak < 1.5 * 4 * MiB
 
 
 def test_a_layout_worker_writes_only_what_a_read_would_not_find(iotest_mod, work_dir):
-    iotest_mod.worker(3, 4096, str(work_dir), [], "write", "0", True, False, 0)
+    iotest_mod.worker(3, 4096, str(work_dir), "write", "0", True, False, 0)
     files = [work_dir / "0" / f"temp_{i}.bin" for i in (1, 2, 3)]
     files[1].unlink()
     files[2].write_bytes(b"short")
@@ -412,20 +410,19 @@ def test_a_layout_worker_writes_only_what_a_read_would_not_find(iotest_mod, work
     iotest_mod.layout_worker(3, 4096, str(work_dir), None, "0", True, False)
     assert [p.stat().st_size for p in files] == [4096] * 3
     assert (files[0].read_bytes(), files[0].stat().st_mtime_ns) == before
-    results = []
-    iotest_mod.worker(3, 4096, str(work_dir), results, "read", "0", True, False, 0)
+    results = [iotest_mod.worker(3, 4096, str(work_dir), "read", "0", True, False, 0)[0]]
     samples = list(iotest_mod.result_samples(results))
     assert len(samples) == 3 and not [s for s in samples if isinstance(s, str)]
 
 
 def test_index_worker_holds_no_file_data(iotest_mod, work_dir):
-    peak = traced_peak(iotest_mod.worker, 2, 4 * MiB, str(work_dir), [], "index", "0", True, False, 0)
+    peak = traced_peak(iotest_mod.worker, 2, 4 * MiB, str(work_dir), "index", "0", True, False, 0)
     assert peak < 0.5 * 4 * MiB
 
 
 def test_simultaneous_reader_holds_only_its_read_buffer(iotest_mod, work_dir, rec_tl):
     iotest_mod.run_layout(2, 4 * MiB, [str(work_dir)], "t", [0], True, True, rec_tl)
-    peak = traced_peak(iotest_mod.worker, 2, 4 * MiB, str(work_dir), [], "read", iotest_mod.worker_counter_name(0),
+    peak = traced_peak(iotest_mod.worker, 2, 4 * MiB, str(work_dir), "read", iotest_mod.worker_counter_name(0),
         True, False, 0, simultaneous_run_id="t")
     assert peak < 1.5 * 4 * MiB
 

@@ -127,11 +127,9 @@ def test_worker_turns_the_shared_start_into_its_own_clock(iotest_mod, work_dir, 
     # gets the start on shared_clock() and moves it onto perf_counter(): here perf_counter() is an hour ahead
     real_perf = time.perf_counter
     monkeypatch.setattr(time, "perf_counter", lambda: real_perf() + 3600)
-    late, sink = [], []
-    iotest_mod.worker(1, 1024, str(work_dir), [], "write", "0", True, True, iotest_mod.shared_clock() + 0.3, False,
-        False, late, timeline=sink)
-    assert late == []
-    (record,) = sink
+    _, late, record = iotest_mod.worker(1, 1024, str(work_dir), "write", "0", True, True, iotest_mod.shared_clock() + 0.3,
+        timeline=True)
+    assert late is None
     # the op's start, in seconds from the barrier
     (op_start,) = array.array("d", record[3])
     assert 0 <= op_start < 60
@@ -177,8 +175,7 @@ def test_a_pass_is_timed_on_perf_counter_whatever_the_shared_clock_counts(iotest
     # the worker comes 5 s late, and its time is from the pass's start, not from its own
     start = real_clock() - 5
     monkeypatch.setattr(iotest_mod, "shared_clock", clock)
-    results = []
-    iotest_mod.worker(2, 1024, str(work_dir), results, mode, "0000", True, True, start, simultaneous_run_id=run_id)
+    results = [iotest_mod.worker(2, 1024, str(work_dir), mode, "0000", True, True, start, simultaneous_run_id=run_id)[0]]
     assert reads
     assert 5 <= iotest_mod.pass_time(results) < 65
 

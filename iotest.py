@@ -34,7 +34,6 @@ try:
 except ImportError:
 	# Windows has no fcntl
 	fcntl = None
-from multiprocessing.managers import SyncManager
 
 numpy_available = False
 try:
@@ -111,8 +110,7 @@ def handle_stop_signals(handler):
 def end_with_parent():
 	# in each process that the main one starts. A signal to the whole group ends it at once, but for Ctrl+C, which is left to
 	# the main process. And it ends as soon as that one is gone, whatever ended it (SIGKILL and the OOM killer too), in a
-	# thread that sleeps until then. Python 3.6 and 3.7 cannot tell: there a worker goes on to the end of its pass, and the
-	# manager stays
+	# thread that sleeps until then. Python 3.6 and 3.7 cannot tell: there a worker goes on to the end of its pass
 	signal.signal(signal.SIGINT, signal.SIG_IGN)
 	handle_stop_signals(signal.SIG_DFL)
 	parent = multiprocessing.parent_process() if sys.version_info >= (3, 8) else None
@@ -128,30 +126,36 @@ def end_with_parent():
 		pass
 
 class Process(multiprocessing.Process):
-	# a worker
+	# a worker. What its target returns comes back as its result, through a pipe of its own: no other process stands between
+	# them, and no lock that a killed worker could keep from the others
+	result = None
+
+	def start(self):
+		self.reader, self.writer = multiprocessing.Pipe(duplex=False)
+		super().start()
+		# only the worker has this end now, so that the pipe ends with it
+		self.writer.close()
+
 	def run(self):
 		end_with_parent()
-		super().run()
+		self.reader.close()
+		self.writer.send(self._target(*self._args))
 
-# how many workers may wait for the manager to answer them, what Python has from 3.11. Before, it was 16: macOS refuses the
-# others (Linux makes them wait), and of 36 workers that write one small file, half ended without their results
-MANAGER_BACKLOG = 128
-
-def prepare_manager():
-	# in the manager process, before it listens
-	end_with_parent()
-	if sys.version_info < (3, 11):
-		listeners = multiprocessing.managers.listener_client
-		listener, client = listeners['pickle']
-		listeners['pickle'] = (lambda address, backlog: listener(address=address, backlog=MANAGER_BACKLOG), client)
-
-def Manager():
-	# Python's temporary folder, which the manager's socket goes into: made here, it is this process that removes it, however
-	# the manager ends
-	multiprocessing.util.get_temp_dir()
-	manager = SyncManager()
-	start_process(manager.start, prepare_manager)
-	return manager
+	def finish(self):
+		# in the main process: waits until the worker has ended, with its result, or None when it was killed or failed. A
+		# second at a time: on Windows Ctrl+C does not wake a wait without an end, and elsewhere a signal that another thread
+		# of this process takes does not
+		while self.is_alive() and not self.reader.poll(1):
+			pass
+		try:
+			if self.reader.poll():
+				self.result = self.reader.recv()
+		except (EOFError, OSError):
+			# it has ended without a result, or in the middle of one
+			pass
+		self.reader.close()
+		while self.is_alive():
+			self.join(1)
 
 def end_processes(processes):
 	# by SIGKILL, which no process can miss: Python drops a SIGTERM that a process gets right after it was forked
@@ -187,14 +191,14 @@ def check_stopped():
 	if stopped_by is not None:
 		sys.exit(128 + stopped_by)
 
-def start_process(start, *args):
+def start_process(process):
 	# a stop raised in the middle would be lost (Python drops it in the hooks that run around a fork), or the new process
 	# would be, before anything here knows it and can end it. So it waits until the start is done, or has failed: the signal
 	# may have ended the new process too
 	global starting
 	starting = True
 	try:
-		start(*args)
+		process.start()
 	finally:
 		starting = False
 		check_stopped()
@@ -833,9 +837,7 @@ class OpTimeline:
 		self.file_indexes.append(file_index)
 
 	def record(self):
-		# plain bytes, which the manager can hold whatever the start method. Pickle copies an array's data
-		# to bytes and keeps that copy until the whole transfer ends, so as bytes a pass's records take one
-		# copy less in the manager and in the parent
+		# plain bytes: pickle copies an array's data to bytes, and keeps that copy until the whole transfer ends
 		return (self.counter, self.ops.tobytes(), self.file_indexes.tobytes(),
 			self.starts.tobytes(), self.durations.tobytes(), self.errors)
 
@@ -877,16 +879,17 @@ def wait_for_barrier(start_time):
 # the verbose per-op line's word for each op
 OP_VERBS = {'write': 'Wrote', 'read': 'Read', 'index': 'Indexed', 'create': 'Create', 'stat': 'Stat', 'unlink': 'Unlink'}
 
-def worker(file_count, file_size, directory, results, mode, counter, quiet, zeros, thread_start_time, unique=False, late_starts=None, progress_to_stderr=False, timeline=None, block_size=None, verify=False, simultaneous_run_id=None):
+def worker(file_count, file_size, directory, mode, counter, quiet, zeros, thread_start_time, unique=False, progress_to_stderr=False, timeline=False, block_size=None, verify=False, simultaneous_run_id=None):
 	# every timed pass's worker; with simultaneous_run_id, a simultaneous pass's writer or reader (mode write or
 	# read) on its own files in that run's tree. The ops append to a list as they go; it becomes one compact
-	# record after the last. thread_start_time, the pass's start, comes on shared_clock(): from here on it is on this
+	# record after the last. Returns that record, by how much the worker started late (None on time) and with timeline
+	# its OpTimeline record. thread_start_time, the pass's start, comes on shared_clock(): from here on it is on this
 	# process's perf_counter(), like the ops
 	thread_start_time = own_clock(thread_start_time)
 	local_results = []
 	local_kinds = [] if mode == 'random' else None
 	# only with --timeline; without it the loop below does no timeline work beyond a None check
-	local_timeline = OpTimeline(counter, thread_start_time) if timeline is not None else None
+	local_timeline = OpTimeline(counter, thread_start_time) if timeline else None
 	log = functools.partial(worker_color_log, int_to_color(os.getpid()), quiet=quiet)
 	log(f'Worker {counter} scheduled to start at {thread_start_time-time.perf_counter():.4f} later in {mode} mode.')
 	writes = mode in ('write', 'random', 'comprehensive')
@@ -912,10 +915,10 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 		folder = None
 	if mode == 'meta_create':
 		remove_meta_leftovers(folder)
+	late = None
 	if time.perf_counter() > thread_start_time:
 		worker_log(f'Worker {counter} started late, expected start time {thread_start_time}, actual start time {time.perf_counter()}', level='error', quiet=quiet)
-		if late_starts is not None:
-			late_starts.append(time.perf_counter() - thread_start_time)
+		late = time.perf_counter() - thread_start_time
 	log(f'Worker {counter} primed, waiting for {thread_start_time-time.perf_counter():.4f} seconds.')
 	# with -q (the default) the loop builds no per-op log line: that costs about as much as a fast metadata op,
 	# inside the timed pass. Without it, log_op() prints the same line as always
@@ -1000,11 +1003,8 @@ def worker(file_count, file_size, directory, results, mode, counter, quiet, zero
 	if mode == 'meta_unlink':
 		remove_meta_dir(work_dir)
 	log(f'Worker {counter} finished.')
-	if local_timeline is not None:
-		# one record per worker and pass, so the manager sees one append, not one per op. Before the results:
-		# a worker that fails after its results arrived would also count as dead, every op failed on top
-		timeline.append(local_timeline.record())
-	results.append(results_record(local_results, local_kinds, ended))
+	return (results_record(local_results, local_kinds, ended), late,
+		None if local_timeline is None else local_timeline.record())
 
 # worker directories are named by the counter at this width whatever the process count, so a run at another
 # count uses the same workers' files: a smaller count is the first workers of a larger one
@@ -1217,9 +1217,10 @@ def data_paths(directory, counter, role, simultaneous_run_id=None):
 	work_dir = simultaneous_worker_dir(directory, simultaneous_run_id, counter)
 	return work_dir, functools.partial(simultaneous_file_path, work_dir, role)
 
-def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zeros, unique=False, block_size=None, verify=False, errors=None):
+def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zeros, unique=False, block_size=None, verify=False):
 	# writes the files the next pass reads that are missing or of another size, before its clock starts, and leaves the
-	# others as they are: a plain worker's, or with run_id a simultaneous run's read files
+	# others as they are: a plain worker's, or with run_id a simultaneous run's read files. Returns an error text for each
+	# that it could not write
 	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify)
 	work_dir, file_path = data_paths(directory, counter, 'read', run_id)
 	failures = []
@@ -1231,10 +1232,7 @@ def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zero
 			op_result = content.write(file_name, i, quiet=quiet, folder=folder)
 			if op_result[0] is None:
 				failures.append(str(op_result[1]))
-	# handed over once, after the last file, like the plain workers' results: the parent counts every file of a
-	# worker that dies before this as failed, so none is counted twice
-	if errors is not None and failures:
-		errors.extend(failures)
+	return failures
 
 def cleanup_simultaneous_tree(directories, run_id):
 	# the run's tree in each directory that has one
@@ -1242,28 +1240,18 @@ def cleanup_simultaneous_tree(directories, run_id):
 		shutil.rmtree(simultaneous_tree(base, run_id), ignore_errors=True)
 
 def run_layout(file_count, file_size, directories, run_id, workers,
-		quiet, zeros, tl, unique=False, block_size=None, verify=False, manager=None):
+		quiet, zeros, tl, unique=False, block_size=None, verify=False):
 	# writes what the next pass reads and does not find, untimed (layout_worker()), for these workers (their
 	# numbers): the plain workers' files, or a simultaneous run's with its run_id. Returns an error text per file
-	# that could not be written. The layout workers hand them over in a list held by manager: run_iotest()'s, or for
-	# the tuner, which lays out outside run_iotest(), one made here
-	if manager is None:
-		with Manager() as manager:
-			return run_layout(file_count, file_size, directories, run_id, workers,
-				quiet, zeros, tl, unique, block_size, verify, manager)
+	# that could not be written
 	tl.teeprint(f"Layout pass, not timed: writing the files to read that are missing or of another size ({len(workers)} workers)...")
 	layout_start = time.perf_counter()
-	layout_processes = []
-	layout_errors = manager.list()
-	for counter in workers:
-		assigned_directory = directories[counter % len(directories)]
-		counter_str = worker_counter_name(counter)
-		p = Process(target=layout_worker, args=(file_count, file_size, assigned_directory, run_id, counter_str, quiet, zeros, unique, block_size, verify, layout_errors))
-		layout_processes.append(p)
-	run_processes(layout_processes)
-	# one bulk fetch: iterating a proxy costs a round trip per item. A worker that died (a MemoryError making
-	# its content, a directory it cannot create, ...) reported nothing, so all its files count as failed
-	failures = layout_errors[:] + dead_worker_errors(layout_processes, file_count)
+	processes = [Process(target=layout_worker, args=(file_count, file_size, directories[counter % len(directories)], run_id,
+		worker_counter_name(counter), quiet, zeros, unique, block_size, verify)) for counter in workers]
+	run_processes(processes)
+	# a worker that died (a MemoryError making its content, a directory it cannot create, ...) reported nothing, so all
+	# its files count as failed
+	failures = [error for p in processes for error in p.result or ()] + dead_worker_errors(processes, file_count)
 	if failures:
 		tl.teeerror(f"Layout pass could not write {len(failures)} read files, first error: {failures[0]}")
 	tl.teeprint(f"Layout pass complete in {time.perf_counter() - layout_start:.4f} s")
@@ -1353,12 +1341,10 @@ def start_and_join(processes):
 	sys.stdout.flush()
 	sys.stderr.flush()
 	for p in processes:
-		start_process(p.start)
+		start_process(p)
 	for p in processes:
-		# a second at a time: on Windows Ctrl+C does not wake a wait without an end, and elsewhere a signal that another
-		# thread of this process takes does not
-		while p.is_alive():
-			p.join(1)
+		# in turn: one that is done before its turn waits with its result, which no figure counts
+		p.finish()
 
 def run_processes(processes):
 	# runs a pass's processes to their end. When the run is stopped before that (Ctrl+C, a signal, an error), they are
@@ -1374,7 +1360,7 @@ def dead_worker_errors(processes, file_count):
 	# (e.g. it cannot create its directory) loses every op it was given
 	errors = []
 	for p in processes:
-		if p.exitcode != 0:
+		if p.result is None:
 			errors.extend([f"worker process exited with code {p.exitcode} before reporting results"] * file_count)
 	return errors
 
@@ -1382,7 +1368,8 @@ def total_failed_ops(result):
 	# layout write failures are failed ops too, under their layout key
 	return sum(len(errors) for errors in result.get('failedOps', {}).values())
 
-def benchmarkGenSpeed(file_size, file_count,zeros,results,timeout=5):
+def benchmarkGenSpeed(file_size, file_count,zeros,timeout=5):
+	# the bytes per second that this process generates
 	start_time = time.perf_counter()
 	c = 0
 	while True:
@@ -1397,8 +1384,7 @@ def benchmarkGenSpeed(file_size, file_count,zeros,results,timeout=5):
 			break
 	genTime = time.perf_counter() - start_time
 	genSize = file_size * c
-	genSpeed = genSize / genTime 
-	results.append(genSpeed)
+	return genSize / genTime
 
 # The generation benchmark times making file content; a worker's read buffer is timed here. bytearray()
 # zero-fills it (about 0.15 s/GiB on one core), so one sample allocation of up to this size gives the rate
@@ -1525,24 +1511,21 @@ def buffer_memory(modes, buffer_size, read_size):
 # ops each process performs per file in each mode (meta is three passes of one op)
 OPS_PER_FILE = {'write': 1, 'read': 1, 'random': 1, 'index': 1, 'comprehensive': 4, 'meta': 3, 'simultaneous': 1}
 
-# memory per op performed, by mode, in the parent and the manager process together. Every run keeps each
-# op's result until it ends: workers hand a pass's over as compact records (8 bytes an op), which the manager
-# holds until the parent fetches them in one go, and the parent keeps them as the float lists of the result
-# dict (about 32 bytes an op). --timeline adds the op's record: 21 bytes in arrays, plus the copies made
-# handing a pass over. Measured as the slope of their peak RSS (VmHWM) from -fc 25000 to 75000 at -pc 8 with
-# 1 KiB files (Python 3.13, Linux, fork, 3 runs per mode). Results: meta 50-63 bytes an op (the manager holds
-# one of its three passes at a time), write, read, index, random and comprehensive 79-85, simultaneous
-# 100-110. The timeline: 36-56 more for meta, 35-90 for the others (also counting the runs before results
-# became records, as its own path did not change). Each figure is the largest slope plus about 20 %, rounded
-# up to 10; write, read and index, which return the same one float per op, share the largest of theirs.
-# These cover the parent and the manager only: each worker's own memory for its pass (its result list, the
-# hand-over copies, and with --timeline the timeline arrays) is not counted separately, since it peaks
-# before the parent decodes that pass, and the ~20 % margin covers it; account for it before tightening
-# these. Failed ops' error texts (100-200 bytes each) are not counted.
-RESULT_BYTES_PER_OP = {'write': 110, 'read': 110, 'index': 110, 'simultaneous': 140, 'comprehensive': 100,
-	'random': 110, 'meta': 80}
-TIMELINE_BYTES_PER_OP = {'write': 110, 'read': 110, 'index': 110, 'simultaneous': 100, 'comprehensive': 110,
-	'random': 110, 'meta': 70}
+# memory per op performed, by mode, in the parent. Every run keeps each op's result until it ends: workers hand a
+# pass's over as compact records (8 bytes an op), and the parent keeps them as the float lists of the result dict
+# (about 32 bytes an op). --timeline adds the op's record: 21 bytes in arrays, plus the copy made handing it over.
+# Measured as the slope of its peak RSS from -fc 10000 to 30000 at -pc 4 with files of 1 byte (Python 3.11, Linux,
+# fork, 2 runs per mode, 2026-12-27). Results: 45 to 67 bytes an op, simultaneous 107 to 111 (listing its tree to
+# delete it counts in). The timeline: 18 to 41 more. Each figure is the largest slope plus about 20 %, rounded up to
+# 10; write, read and index, which return the same one float per op, share the largest of theirs.
+# These cover the parent only: each worker's own memory for its pass (its result list, and with --timeline the
+# timeline arrays) is not counted separately, since it peaks before the parent decodes that pass, and the ~20 %
+# margin covers it; account for it before tightening these. Failed ops' error texts (100-200 bytes each) are not
+# counted.
+RESULT_BYTES_PER_OP = {'write': 90, 'read': 90, 'index': 90, 'simultaneous': 140, 'comprehensive': 70,
+	'random': 70, 'meta': 60}
+TIMELINE_BYTES_PER_OP = {'write': 50, 'read': 50, 'index': 50, 'simultaneous': 50, 'comprehensive': 30,
+	'random': 50, 'meta': 40}
 
 def worker_memory():
 	# what a worker takes beside its test data. Forked, it shares most of its memory with this process; started any other
@@ -1556,7 +1539,7 @@ MEMORY_MARGIN = 1.2
 
 def memory_per_process(modes, buffer_size, file_count, timeline=False, read_size=None, margin=MEMORY_MARGIN):
 	# a worker by itself and its data buffers (file content of buffer_size, read buffers of read_size, by default the same),
-	# plus what the parent and the manager keep for every op it performs over the run
+	# plus what the parent keeps for every op it performs over the run
 	op_bytes = sum(OPS_PER_FILE.get(mode, 0) * (RESULT_BYTES_PER_OP.get(mode, 0)
 		+ (TIMELINE_BYTES_PER_OP.get(mode, 0) if timeline else 0)) for mode in modes)
 	read_size = buffer_size if read_size is None else read_size
@@ -1751,13 +1734,6 @@ def report_base_name(modes, directories, file_size, file_count, process_count, c
 			kept.append(char)
 		dir_str_repr = ''.join(kept) + marker
 	return head + dir_str_repr + tail
-
-def collect_timeline(timeline_passes, pass_timeline, pass_index, mode):
-	if timeline_passes is not None:
-		# one bulk fetch of the pass's records (one per worker), then empty the manager's list so the
-		# manager process does not hold them too
-		timeline_passes.append((pass_index, mode, pass_timeline[:]))
-		del pass_timeline[:]
 
 def timeline_ops(record):
 	# one worker's ops of one pass, in the order it ran them, so by start: (start, op, worker, file_index, duration, error)
@@ -2081,7 +2057,6 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 	buffer_size = content_size(file_size, block_size)
 	read_size = block_size or file_size
 	write_count, read_count = simultaneous_roles
-	processes = []
 	# result key -> its record (add_key())
 	keys = {}
 	start_notes = []
@@ -2089,169 +2064,146 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
 	missing = [counter for counter, (_, wrong) in enumerate(scan[:process_count]) if wrong]
 	checking = verifies_first(options)
-	with Manager() as manager:
-		# bench mark file generation performance first
-		results = manager.list()
-		# workers record a timeline only with --timeline
-		timeline_passes = [] if options.timeline else None
-		pass_index = 0
-		gen_benchmark_workers = write_count if 'simultaneous' in modes else process_count
-		# measured before the generation benchmark's processes compete for memory bandwidth
-		alloc_workers = read_buffer_workers(modes, process_count, read_count)
-		alloc_time = read_buffer_alloc_time(read_size, alloc_workers, measure_alloc_speed(read_size)) if alloc_workers else 0.0
-		benchmarked = False
-		if all(mode in ('read', 'index', 'meta') for mode in modes):
-			# it estimates how long workers take to generate data before the start barrier
-			genTimeCalc = 0
-			if 'meta' in modes:
-				tl.teeprint("Skipping file generation benchmark (read, index and meta workers generate no data up front)")
-			else:
-				tl.teeprint("Skipping file generation benchmark (read and index workers generate no data up front)")
+	# (pass, mode, its workers' records) of each pass; None each without --timeline
+	timeline_passes = []
+	pass_index = 0
+	gen_benchmark_workers = write_count if 'simultaneous' in modes else process_count
+	# measured before the generation benchmark's processes compete for memory bandwidth
+	alloc_workers = read_buffer_workers(modes, process_count, read_count)
+	alloc_time = read_buffer_alloc_time(read_size, alloc_workers, measure_alloc_speed(read_size)) if alloc_workers else 0.0
+	benchmarked = False
+	if all(mode in ('read', 'index', 'meta') for mode in modes):
+		# it estimates how long workers take to generate data before the start barrier
+		genTimeCalc = 0
+		if 'meta' in modes:
+			tl.teeprint("Skipping file generation benchmark (read, index and meta workers generate no data up front)")
 		else:
-			benchmarked = True
-			if zeros:
-				generator = 'zeros'
-			elif numpy_available:
-				generator = 'numpy SFC64'
-			else:
-				generator = 'random.getrandbits'
-			# workers generate only the buffer they hold
-			buffer_kind = 'chunk pools' if block_size else 'files'
-			tl.teeprint(f"Benchmarking file generation performance... using {gen_benchmark_workers}x {generator} with {format_bytes(buffer_size)}B {buffer_kind} * {file_count if file_count else '∞'} for {options.benchmark_time}s")
-			for counter in range(gen_benchmark_workers):
-				p = Process(target=benchmarkGenSpeed, args=(buffer_size, file_count,zeros,results,options.benchmark_time))
-				processes.append(p)
-			genStartTime = time.perf_counter()
-			run_processes(processes)
-			processes.clear()
-			genTime = time.perf_counter() - genStartTime
-			genSpeed = sum(results[:])
-			if genSpeed > 0:
-				genTimeCalc = buffer_size * gen_benchmark_workers / genSpeed
-			else:
-				genTimeCalc = 0
-				tl.teeerror("File generation benchmark returned zero speed; using minimal process start delay")
-			tl.teeprint(f"Generation speed:      \t{format_bytes(genSpeed)}B/s")
-			tl.teeprint(f"                       \t{format_bytes(genSpeed * 8,use_1024_bytes=False)}b/s")
-			tl.teeprint(f"Generation test time:  \t{genTime:.4f} s")
-			tl.teeprint(f"Gen time calculated:   \t{genTimeCalc:.4f} s")
-		processStartDelay = process_start_delay(process_count, genTimeCalc, alloc_time)
-		if alloc_workers:
-			tl.teeprint(f"Read buffer alloc time:\t{alloc_time:.4f} s")
-		if benchmarked or alloc_workers:
-			tl.teeprint(f"Process start delay:   \t{processStartDelay:.4f} s")
-		sync_start_at = options.start_at
-		# a meta run is three passes with their own barriers
-		pass_modes = []
-		for mode in modes:
-			pass_modes.extend(['meta_' + phase for phase in META_PHASES] if mode == 'meta' else [mode])
-		def lay_out(run_id, workers):
-			# before a pass that reads: False, with the failures under a key of their own (layout_1, layout_2, ... when
-			# several fail), when a file it reads could not be written. The report, the JSON and the report files show
-			# them, the run exits 1, and the pass is skipped. The layout's writes are not timed: it has no times
-			failures = run_layout(file_count, file_size, directories, run_id, workers, quiet, zeros, tl, unique,
-				block_size, verify, manager)
-			if failures:
-				add_key(keys, 'layout', failures, len(workers), planned_ops=file_count * len(workers))
-			return not failures
-		for mode in pass_modes:
-			if mode == 'benchmark':
+			tl.teeprint("Skipping file generation benchmark (read and index workers generate no data up front)")
+	else:
+		benchmarked = True
+		if zeros:
+			generator = 'zeros'
+		elif numpy_available:
+			generator = 'numpy SFC64'
+		else:
+			generator = 'random.getrandbits'
+		# workers generate only the buffer they hold
+		buffer_kind = 'chunk pools' if block_size else 'files'
+		tl.teeprint(f"Benchmarking file generation performance... using {gen_benchmark_workers}x {generator} with {format_bytes(buffer_size)}B {buffer_kind} * {file_count if file_count else '∞'} for {options.benchmark_time}s")
+		processes = [Process(target=benchmarkGenSpeed, args=(buffer_size, file_count, zeros, options.benchmark_time))
+			for _ in range(gen_benchmark_workers)]
+		genStartTime = time.perf_counter()
+		run_processes(processes)
+		genTime = time.perf_counter() - genStartTime
+		genSpeed = sum(p.result or 0 for p in processes)
+		if genSpeed > 0:
+			genTimeCalc = buffer_size * gen_benchmark_workers / genSpeed
+		else:
+			genTimeCalc = 0
+			tl.teeerror("File generation benchmark returned zero speed; using minimal process start delay")
+		tl.teeprint(f"Generation speed:      \t{format_bytes(genSpeed)}B/s")
+		tl.teeprint(f"                       \t{format_bytes(genSpeed * 8,use_1024_bytes=False)}b/s")
+		tl.teeprint(f"Generation test time:  \t{genTime:.4f} s")
+		tl.teeprint(f"Gen time calculated:   \t{genTimeCalc:.4f} s")
+	processStartDelay = process_start_delay(process_count, genTimeCalc, alloc_time)
+	if alloc_workers:
+		tl.teeprint(f"Read buffer alloc time:\t{alloc_time:.4f} s")
+	if benchmarked or alloc_workers:
+		tl.teeprint(f"Process start delay:   \t{processStartDelay:.4f} s")
+	sync_start_at = options.start_at
+	# a meta run is three passes with their own barriers
+	pass_modes = []
+	for mode in modes:
+		pass_modes.extend(['meta_' + phase for phase in META_PHASES] if mode == 'meta' else [mode])
+	def lay_out(run_id, workers):
+		# before a pass that reads: False, with the failures under a key of their own (layout_1, layout_2, ... when
+		# several fail), when a file it reads could not be written. The report, the JSON and the report files show
+		# them, the run exits 1, and the pass is skipped. The layout's writes are not timed: it has no times
+		failures = run_layout(file_count, file_size, directories, run_id, workers, quiet, zeros, tl, unique,
+			block_size, verify)
+		if failures:
+			add_key(keys, 'layout', failures, len(workers), planned_ops=file_count * len(workers))
+		return not failures
+	def run_pass(mode, roles, run_id=None):
+		# one timed pass, whose workers all start together. roles: {what they do: how many of them}, the first workers of
+		# each: tuning attempts at smaller counts overwrite the same writer files and read the layout's files, which the
+		# tuner lays out for its largest process count. Returns for each role its results records, an error text for each
+		# op of the workers that died, and by how much those that started late were late
+		nonlocal sync_start_at
+		if sync_start_at is not None:
+			thread_start_time = first_pass_start(sync_start_at, processStartDelay, tl, start_notes, start_late)
+			sync_start_at = None
+		else:
+			thread_start_time = shared_clock() + processStartDelay
+		processes = {role: [Process(target=worker, args=(file_count, file_size, directories[counter % len(directories)], role,
+			worker_counter_name(counter), quiet, zeros, thread_start_time, unique, json_to_stdout, options.timeline, block_size,
+			verify, run_id)) for counter in range(count)] for role, count in roles.items()}
+		run_processes(list(itertools.chain(*processes.values())))
+		came_back = {}
+		all_late, timelines = [], []
+		for role, workers in processes.items():
+			results = [p.result for p in workers if p.result is not None]
+			late = [seconds for _, seconds, _ in results if seconds is not None]
+			came_back[role] = [record for record, _, _ in results], dead_worker_errors(workers, file_count), late
+			all_late += late
+			timelines += [timeline for _, _, timeline in results]
+		timeline_passes.append((pass_index, 'meta' if mode.startswith('meta_') else mode, timelines))
+		warn_late_starts(tl, mode, all_late, sum(roles.values()))
+		return came_back
+	for mode in pass_modes:
+		if mode == 'benchmark':
+			continue
+		pass_index += 1
+		if mode in ('write', 'random', 'comprehensive'):
+			checking = False
+		if mode == 'random' or (mode == 'read' and not checking):
+			if missing and not lay_out(None, missing):
 				continue
-			pass_index += 1
-			if mode in ('write', 'random', 'comprehensive'):
-				checking = False
-			if mode == 'random' or (mode == 'read' and not checking):
-				if missing and not lay_out(None, missing):
+			missing = []
+		elif mode == 'write':
+			missing = []
+		elif mode == 'comprehensive':
+			# it renames and deletes every file
+			missing = list(range(process_count))
+		if mode == 'simultaneous':
+			run_id = simultaneous_run_id or tl.currentDateTime
+			try:
+				if not simultaneous_skip_layout and not lay_out(run_id, range(process_count)):
+					# the finally below still cleans the tree up
 					continue
-				missing = []
-			elif mode == 'write':
-				missing = []
-			elif mode == 'comprehensive':
-				# it renames and deletes every file
-				missing = list(range(process_count))
-			if mode == 'simultaneous':
-				run_id = simultaneous_run_id or tl.currentDateTime
-				try:
-					if not simultaneous_skip_layout and not lay_out(run_id, range(process_count)):
-						# the finally below still cleans the tree up
-						continue
-					write_results = manager.list()
-					read_results = manager.list()
-					write_late = manager.list()
-					read_late = manager.list()
-					pass_timeline = manager.list() if timeline_passes is not None else None
-					if sync_start_at is not None:
-						thread_start_time = first_pass_start(sync_start_at, processStartDelay, tl, start_notes, start_late)
-						sync_start_at = None
-					else:
-						thread_start_time = shared_clock() + processStartDelay
-					tl.teeprint(f"Simultaneous mode: {write_count} writers + {read_count} readers...")
-					def role_workers(role, count, role_results, role_late):
-						# the first workers of the role: tuning attempts at smaller counts overwrite the same writer
-						# files and read the layout's files, which the tuner lays out for its largest process count
-						return [Process(target=worker, args=(file_count, file_size, directories[counter % len(directories)],
-							role_results, role, worker_counter_name(counter), quiet, zeros, thread_start_time, unique,
-							role_late, False, pass_timeline, block_size, verify, run_id)) for counter in range(count)]
-					write_processes = role_workers('write', write_count, write_results, write_late)
-					read_processes = role_workers('read', read_count, read_results, read_late)
-					run_processes(write_processes + read_processes)
-					# one bulk fetch per list: iterating a proxy costs a round trip per item
-					write_results, read_results = write_results[:], read_results[:]
-					write_late, read_late = write_late[:], read_late[:]
-					add_key(keys, 'write', itertools.chain(result_samples(write_results), dead_worker_errors(write_processes, file_count)),
-						write_count, pass_time(write_results), write_late)
-					add_key(keys, 'read', itertools.chain(result_samples(read_results), dead_worker_errors(read_processes, file_count)),
-						read_count, pass_time(read_results), read_late)
-					collect_timeline(timeline_passes, pass_timeline, pass_index, mode)
-					warn_late_starts(tl, 'simultaneous', write_late + read_late, process_count)
-				finally:
-					if not simultaneous_skip_cleanup:
-						to_the_end(cleanup_simultaneous_tree, directories, run_id)
-						tl.teeprint("Simultaneous mode: cleaned up temporary files.")
-				continue
-			processes = []
-			results = manager.list()
-			late = manager.list()
-			pass_timeline = manager.list() if timeline_passes is not None else None
-			if sync_start_at is not None:
-				thread_start_time = first_pass_start(sync_start_at, processStartDelay, tl, start_notes, start_late)
-				sync_start_at = None
-			else:
-				thread_start_time = shared_clock() + processStartDelay
-			for counter in range(process_count):
-				assigned_directory = directories[counter % len(directories)]
-				counter = worker_counter_name(counter)
-				p = Process(target=worker, args=(file_count, file_size, assigned_directory, results, mode, counter, quiet, zeros, thread_start_time, unique, late, json_to_stdout, pass_timeline, block_size, verify))
-				processes.append(p)
-			run_processes(processes)
-			dead_errors = dead_worker_errors(processes, file_count)
-			processes.clear()
-			# one bulk fetch per list: iterating a proxy costs a round trip per item
-			results, late = results[:], late[:]
-			total_time = pass_time(results)
-			collect_timeline(timeline_passes, pass_timeline, pass_index, 'meta' if mode.startswith('meta_') else mode)
-			if mode == 'comprehensive':
-				# a worker's record holds each file's write, move, stat and read in turn
-				records = [add_key(keys, key, itertools.chain(result_samples(results, every=4, offset=offset), dead_errors),
-					process_count, late=late, estimated=True) for offset, key in enumerate(('write', 'move', 'stat', 'read'))]
-				# the pass's wall time, split across the four by their share of op time
-				sums = [sum(record['times']) for record in records]
-				for record, part in zip(records, sums):
-					record['total_time'] = total_time * (part / sum(sums)) if sum(sums) > 0 else total_time
-			elif mode == 'random':
-				# each op's kind is in its worker's record; dead workers never reported, so their kind is unknown
-				for kind in ('write', 'read'):
-					if any(OP_CODES[kind] in kinds for _, kinds, _, _ in results):
-						add_key(keys, 'random_' + kind, result_samples(results, kind=OP_CODES[kind]), process_count, total_time, late)
-				if dead_errors:
-					add_key(keys, 'random', dead_errors, process_count, total_time, late)
-			else:
-				add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, total_time, late)
-			warn_late_starts(tl, mode, late, process_count)
+				tl.teeprint(f"Simultaneous mode: {write_count} writers + {read_count} readers...")
+				roles = {'write': write_count, 'read': read_count}
+				for role, (results, dead_errors, late) in run_pass(mode, roles, run_id).items():
+					add_key(keys, role, itertools.chain(result_samples(results), dead_errors), roles[role], pass_time(results), late)
+			finally:
+				if not simultaneous_skip_cleanup:
+					to_the_end(cleanup_simultaneous_tree, directories, run_id)
+					tl.teeprint("Simultaneous mode: cleaned up temporary files.")
+			continue
+		results, dead_errors, late = run_pass(mode, {mode: process_count})[mode]
+		total_time = pass_time(results)
+		if mode == 'comprehensive':
+			# a worker's record holds each file's write, move, stat and read in turn
+			records = [add_key(keys, key, itertools.chain(result_samples(results, every=4, offset=offset), dead_errors),
+				process_count, late=late, estimated=True) for offset, key in enumerate(('write', 'move', 'stat', 'read'))]
+			# the pass's wall time, split across the four by their share of op time
+			sums = [sum(record['times']) for record in records]
+			for record, part in zip(records, sums):
+				record['total_time'] = total_time * (part / sum(sums)) if sum(sums) > 0 else total_time
+		elif mode == 'random':
+			# each op's kind is in its worker's record; dead workers never reported, so their kind is unknown
+			for kind in ('write', 'read'):
+				if any(OP_CODES[kind] in kinds for _, kinds, _, _ in results):
+					add_key(keys, 'random_' + kind, result_samples(results, kind=OP_CODES[kind]), process_count, total_time, late)
+			if dead_errors:
+				add_key(keys, 'random', dead_errors, process_count, total_time, late)
+		else:
+			add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, total_time, late)
+		warn_late_starts(tl, mode, late, process_count)
 	report_errors = []
 	writes_reports = not options.no_report and bool(keys)
 	# an explicit --timeline is written also with -nr (and -S), like --json
-	writes_timeline = timeline_passes is not None and bool(keys)
+	writes_timeline = options.timeline and bool(keys)
 	if writes_reports or writes_timeline:
 		report_base = os.path.join(directories[0], report_base_name(modes, directories, file_size, file_count, process_count, tl.currentDateTime))
 	new_file = functools.partial(own_file_opener, None)
@@ -2689,7 +2641,7 @@ def climain():
 		else:
 			result = run_iotest(options, tl=tl)
 	finally:
-		# the manager is still there when the stop came as it was started, or a second Ctrl+C as it was asked to end
+		# none is left, unless a second Ctrl+C came while they were ended
 		end_processes(multiprocessing.active_children())
 		# after -cl too: a clean-up that was cut short (a second Ctrl+C) leaves files
 		hints = left_trees_hint(options.directories), leftover_hint(options.directories, largest_worker_run, options.file_count)

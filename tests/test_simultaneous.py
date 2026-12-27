@@ -186,15 +186,6 @@ def test_a_layout_worker_that_dies_fails_all_its_files_once(iotest_mod, run_main
     assert iotest_mod.total_failed_ops(result) == 3
 
 
-def test_the_layout_uses_the_runs_manager(iotest_mod, run_main, monkeypatch):
-    real = iotest_mod.Manager
-    made = []
-    monkeypatch.setattr(iotest_mod, "Manager", lambda: made.append(1) or real())
-    result = run_main(["simultaneous"], process_count=2)
-    assert iotest_mod.total_failed_ops(result) == 0
-    assert len(made) == 1
-
-
 def test_simultaneous_tuning_exits_1_when_its_layout_fails(iotest_mod, work_dir, rec_tl):
     # the tuner lays out under the logger's datetime, with max(pc - 1, 1) workers
     block_layout(iotest_mod, work_dir, rec_tl.currentDateTime, [0])

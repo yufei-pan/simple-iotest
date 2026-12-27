@@ -1,8 +1,8 @@
 import math
 import os
 import signal
-import socket
 import sys
+import time
 
 import pytest
 
@@ -92,8 +92,7 @@ def test_a_failed_stat_fails_its_op_and_the_comprehensive_worker_goes_on(iotest_
         return real_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(iotest_mod.os, "stat", stat)
-    results = []
-    iotest_mod.worker(2, 1024, str(work_dir), results, "comprehensive", "0", True, True, 0)
+    results = [iotest_mod.worker(2, 1024, str(work_dir), "comprehensive", "0", True, True, 0)[0]]
     # each file's write, move, stat and read, in turn
     samples = list(iotest_mod.result_samples(results))
     assert len(samples) == 8
@@ -175,22 +174,45 @@ def test_dead_comprehensive_worker_fails_every_step(run_main, work_dir):
         "write": 2, "move": 2, "stat": 2, "read": 2}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-def test_workers_that_are_done_at_the_same_moment_are_not_refused(iotest_mod):
-    # a manager that does not get to answer: 100 may wait for it. macOS refuses those beyond its queue, and Linux does when
-    # they do not wait
-    manager = iotest_mod.Manager()
-    waiting = [socket.socket(socket.AF_UNIX) for _ in range(100)]
-    try:
-        os.kill(manager._process.pid, signal.SIGSTOP)
-        for connection in waiting:
-            connection.setblocking(False)
-            connection.connect(manager.address)
-    finally:
-        for connection in waiting:
-            connection.close()
-        os.kill(manager._process.pid, signal.SIGCONT)
-        manager.shutdown()
+def test_what_many_workers_return_at_the_same_moment_all_comes_back(iotest_mod):
+    # under every start method. 3.72.0's workers all went to one process, which on macOS refused those beyond its queue
+    processes = [iotest_mod.Process(target=bytes, args=(count,)) for count in range(40)]
+    iotest_mod.run_processes(processes)
+    assert [p.result for p in processes] == [bytes(count) for count in range(40)]
+    assert iotest_mod.dead_worker_errors(processes, 1) == []
+
+
+def test_a_result_larger_than_a_pipe_holds_comes_back(iotest_mod):
+    # a pipe holds 64 KiB: the later workers wait with the rest until it is their turn
+    sizes = [0, 5 * 2 ** 20, 2 ** 20, 5 * 2 ** 20]
+    processes = [iotest_mod.Process(target=bytes, args=(size,)) for size in sizes]
+    iotest_mod.run_processes(processes)
+    assert [len(p.result) for p in processes] == sizes
+
+
+@pytest.mark.patches_workers
+def test_a_worker_killed_while_it_hands_over_costs_only_its_own_results(iotest_mod, tmp_path):
+    # the OOM killer's SIGKILL, for example. The first worker, which the main process waits for, kills the second, which has
+    # not got rid of its 5 MiB
+    pid_file = tmp_path / "pid"
+
+    def big_result():
+        pid_file.write_text(str(os.getpid()))
+        return bytes(5 * 2 ** 20)
+
+    def killer():
+        while not (pid_file.exists() and pid_file.read_text()):
+            time.sleep(0.01)
+        time.sleep(0.5)
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        return "done"
+
+    processes = [iotest_mod.Process(target=killer, args=()), iotest_mod.Process(target=big_result, args=()),
+                 iotest_mod.Process(target=bytes, args=(5 * 2 ** 20,))]
+    iotest_mod.run_processes(processes)
+    assert [p.result for p in processes] == ["done", None, bytes(5 * 2 ** 20)]
+    assert iotest_mod.dead_worker_errors(processes, 2) == [
+        f"worker process exited with code {-signal.SIGKILL} before reporting results"] * 2
 
 
 @pytest.mark.parametrize("mode", ["read", "random"])
