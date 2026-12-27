@@ -373,6 +373,21 @@ def test_test_files_that_are_in_memory_count(run_main, iotest_mod, work_dir, mon
     assert result["process_count"] == process_count
 
 
+@pytest.mark.parametrize("limited", [False, True])
+def test_test_files_that_cannot_stay_in_memory_are_refused(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers, rec_tl, limited):
+    # one worker's 30 files of 1 MiB beside the one that it holds: more than the 14 MiB that are left, on a machine that has 1 GiB.
+    # The files are no process's: the OOM killer would end others for them
+    lines = ["36 1 0:50 / / rw - ext4 /dev/sda1 rw", f"37 36 0:51 / {os.path.realpath(work_dir)} rw - tmpfs none rw"]
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
+    monkeypatch.setattr(iotest_mod, "whole_memory", lambda: 1024 * MiB)
+    memory_left(14 * MiB, limited=limited)
+    with pytest.raises(SystemExit) as stop:
+        run_main(["write"], process_count=4, file_count=30, file_size=MiB, tl=rec_tl)
+    assert stop.value.code == 1
+    assert any("whose test files stay in memory" in m and "Reduce -fs or -fc." in m for m in rec_tl.printed)
+    assert not list(work_dir.rglob("temp_*"))
+
+
 @pytest.mark.parametrize("use_numpy", [False, True])
 def test_generating_data_takes_little_beside_the_buffer(iotest_mod, monkeypatch, use_numpy):
     # 3.73.0 took 49 MiB a worker beside its 30 MiB file, which no estimate counted

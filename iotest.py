@@ -2064,10 +2064,12 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		laying_out = sum(1 for _, wrong, _ in scan[:count] if wrong)
 		return max(count * worker_needs(modes, margin=margin), laying_out * worker_needs([*modes, 'layout'], margin=margin))
 
-	def memory_needed(count):
-		# with the test files where they are in memory themselves
+	def files_in_memory(count):
 		needed = space(count)[0] if in_memory else {}
-		return workers_need(count) + sum(needed[d] for d in in_memory)
+		return sum(needed[d] for d in in_memory)
+
+	def memory_needed(count):
+		return workers_need(count) + files_in_memory(count)
 
 	memory, swap, limited = available_memory(mountinfo)
 	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
@@ -2079,10 +2081,14 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		# simultaneous mode keeps a writer and a reader
 		fewest = 2 if 'simultaneous' in modes else 1
 		# refused is only what cannot go well: what is in use now may make room (macOS swaps; ZFS's cache, which Linux does not
-		# count as available, shrinks), but not beyond the whole machine, or a limit
-		if workers_need(fewest, margin=1) > (memory if limited else whole_memory()) + swap:
-			tl.teeerror(f"Not even {fewest} process{'es' if fewest > 1 else ''} would fit into "
-				f"{'what that limit leaves' if limited else 'all the memory of this machine'}. Nothing was written. " + (
+		# count as available, shrinks), but not beyond the whole machine, or a limit. Nor for test files that stay in memory: they
+		# are no process's, so the OOM killer would end others for them
+		files = files_in_memory(fewest)
+		if workers_need(fewest, margin=1) + files > (memory if limited or files else whole_memory()) + swap:
+			room = 'what that limit leaves' if limited else 'the memory that is left' if files else 'all the memory of this machine'
+			tl.teeerror(f"Not even {fewest} process{'es' if fewest > 1 else ''}{', whose test files stay in memory,' if files else ''} "
+				f"would fit into {room}. Nothing was written. " + (
+				"Reduce -fs or -fc." if files else
 				"Reduce -fs or -fc, or give -bs (such as -bs 1m), with which a process holds far less than a file."
 				if block_size is None else "Reduce -bs or -fc."))
 			sys.exit(1)
