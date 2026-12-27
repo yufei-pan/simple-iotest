@@ -1,4 +1,7 @@
 import csv
+import time
+
+import pytest
 
 
 def test_csv_keeps_every_sample_when_columns_differ(run_main, work_dir, rec_tl):
@@ -12,3 +15,16 @@ def test_csv_keeps_every_sample_when_columns_differ(run_main, work_dir, rec_tl):
     assert len(data) == 4
     assert [row[1] != "" for row in data] == [True, True, True, True]
     assert [row[0] != "" for row in data] == [True, True, False, False]
+
+
+@pytest.mark.patches_workers
+def test_the_rows_of_the_csv_follow_the_workers_numbers(run_main, iotest_mod, work_dir, monkeypatch):
+    # not the order in which they are done: here the last one is first
+    def worker(file_count, file_size, directory, mode, counter, *args):
+        time.sleep(0.3 * (2 - int(counter)))
+        return iotest_mod.results_record([int(counter) + 1.0], ended=1.0), None, None
+
+    monkeypatch.setattr(iotest_mod, "worker", worker)
+    run_main(["write"], process_count=3, no_report=False)
+    (csv_path,) = work_dir.glob("iotest_*.csv")
+    assert csv_path.read_text().splitlines() == ["write_time", "1.0", "2.0", "3.0"]

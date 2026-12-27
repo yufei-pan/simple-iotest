@@ -4,7 +4,7 @@ Ever feel like fio is too complicated and too optimized? Well, simple-iotest cov
 
 Using the most simple non-optimized write() or writev() (just like your code!) to test file system io performance.
 
-Warning: a worker that writes or reads holds a whole test file in memory (random and comprehensive workers two of them; index and meta workers none), unless `-bs` is set: then up to 16 MiB of test data and one block. iotest also keeps about 60 to 140 bytes per operation for the results until the run ends (30 to 50 more with `-tl`). Before anything is written, it estimates the memory the run needs, test files on a tmpfs included, and compares it with what is available: on Linux the host's memory and swap, or less under the memory limit of a container or a batch job; on macOS the memory without swap; Windows is not asked. A run that needs more gets fewer processes, and exits 1 when not even one (`simultaneous`: two) would fit. One that needs more than 90% of the available memory warns and waits 15 seconds before going on.
+Warning: a worker that writes or reads holds a whole test file in memory (random and comprehensive workers two of them; index and meta workers none), unless `-bs` is set: then up to 16 MiB of test data and one block. iotest also keeps about 60 to 140 bytes per operation for the results until the run ends (30 to 50 more with `-tl`). Before anything is written, it estimates the memory the run needs, test files on a tmpfs included, and compares it with what is available: on Linux the host's memory and swap, or less under the memory limit of a container or a batch job; on macOS the memory without swap; Windows is not asked. A run that needs more gets fewer processes. It exits 1 when even one (`simultaneous`: two) needs more than the whole machine has, or than such a limit leaves. One that needs more than 90% of the available memory warns and waits 15 seconds before going on.
 
 Note:
 	Tee_Logger is a required dependency and is installed automatically. Results are also logged to `/var/log/` by default (change it with `-ld`, or turn it off with `-nl`) for future keeping.
@@ -123,7 +123,7 @@ mssh node[1-8] "iotest -d /scratch/\$(hostname) --start_at $T -j /scratch/iotest
 
 ### Exit codes
 - `0`: the run completed and every operation succeeded.
-- `1`: at least one I/O operation failed (the report shows how many and the first error; a `--verify` mismatch counts as a failed read), the target does not have enough free space or the host not enough memory (nothing is written), throughput tuning could not reach its target, a layout pass could not write every file (the timed pass that reads them does not run; the failures count as failed `layout` ops), or a result file could not be written (the report is still printed).
+- `1`: at least one I/O operation failed (the report shows how many and the first error; a `--verify` mismatch counts as a failed read), the target does not have enough free space, or one process alone needs more memory than there is (nothing is written), throughput tuning could not reach its target, a layout pass could not write every file (the timed pass that reads them does not run; the failures count as failed `layout` ops), or a result file could not be written (the report is still printed).
 - `2`: invalid arguments, e.g. `-fc 0` or an unparseable `-fs`.
 - `143`, `129`: [stopped](#stopping-a-run) by SIGTERM or SIGHUP.
 
@@ -209,7 +209,7 @@ options:
 ## Upgrading to 3.74.0 from 3.73.0
 
 The options, test files, CSV columns, JSON fields and timeline are unchanged. What a script can notice:
-- Exit 1 before anything is written: when not even one process fits into the memory (`simultaneous`: two), where 3.73.0 warned, waited 15 seconds and went on; and when very many small files would fill the disk, as each now counts for whole blocks of 4 KiB.
+- Exit 1 before anything is written: when even one process (`simultaneous`: two) needs more memory than the whole machine has, or than the limit of a container or a batch job leaves, where 3.73.0 warned, waited 15 seconds and went on; and when very many small files would fill the disk, as each now counts for whole blocks of 4 KiB.
 - Fewer processes than `-pc`, with a message, in more cases: on macOS, under the memory limit of a container or a batch job, with test files on a tmpfs, and with very many processes, which now count for 8 MiB each beside their test data (24 MiB on macOS). The JSON's `process_count` of a result says how many ran, as before.
 - `-S` prints errors to stderr: why a run exits 1, or is short of memory. With `-S -nl` 3.73.0 said nothing.
 - New lines in the output: the filesystem of each `-d` (on Linux), and whether iotest made the directory, which shows a share that is not mounted; a warning, also in the report, where the files stay in memory (tmpfs, an overlay mounted `volatile`); a warning when the filesystem has too few inodes.

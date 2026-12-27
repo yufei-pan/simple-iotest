@@ -206,3 +206,10 @@ def test_simultaneous_tuning_exits_1_when_its_layout_fails(iotest_mod, work_dir,
     assert exit_info.value.code == 1
     assert any("Layout pass could not write 1 read files" in line for line in rec_tl.printed)
     assert not (Path(work_dir) / f".iotest_simul_{rec_tl.currentDateTime}").exists()
+
+
+def test_run_iotest_still_takes_what_it_no_longer_needs(iotest_mod, work_dir, rec_tl):
+    options = iotest_mod.RunOptions(file_size=1024, file_count=1, process_count=2, directories=str(work_dir), modes=["simultaneous"],
+        zeros=True, no_report=True, benchmark_time=1)
+    result = iotest_mod.run_iotest(options, tl=rec_tl, simultaneous_layout_workers=2)
+    assert iotest_mod.total_failed_ops(result) == 0

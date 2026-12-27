@@ -60,8 +60,9 @@ COLOR_END = '\033[0m'
 
 def show_any_text():
 	# what stdout's encoding cannot show (a -d whose name is not valid text; anything but ASCII under some locales) is
-	# printed as an escape, as Python does on stderr: it is no reason to end a run. Python 3.6 cannot do that
-	if hasattr(sys.stdout, 'reconfigure'):
+	# printed as an escape, as Python does on stderr: it is no reason to end a run. Python 3.6 cannot do that. Where stdout
+	# has another rule it keeps it: in the C and POSIX locales (cron) such a name comes out as the bytes that it has
+	if getattr(sys.stdout, 'errors', None) == 'strict' and hasattr(sys.stdout, 'reconfigure'):
 		sys.stdout.reconfigure(errors='backslashreplace')
 
 def printWithColor(msg, level = 'info'):
@@ -1627,6 +1628,12 @@ def read_meminfo():
 	except (OSError, subprocess.SubprocessError, AttributeError, KeyError):
 		return math.inf, 0
 
+def whole_memory():
+	# all the memory that this machine has, whoever uses it now; math.inf where it does not say (Windows)
+	if 'SC_PHYS_PAGES' not in getattr(os, 'sysconf_names', {}):
+		return math.inf
+	return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+
 def memory_cgroups(mountinfo_lines):
 	# the folders of the control groups whose limits hold for this process, its own and those above it: a container's, a
 	# batch job's. With cgroup v2, or v1's memory controller (CentOS 7)
@@ -1675,8 +1682,9 @@ def available_memory(mountinfo_lines):
 		except OSError:
 			continue
 		left = functools.partial(cgroup_left, folder)
-		# the group's file cache is as good as free: the kernel drops it first. v1 has the groups below it in total_ alone
-		cache = sum(int(stats.get('total_' + name, stats.get(name, 0))) for name in ('inactive_file', 'active_file'))
+		# the group's file cache is as good as free: the kernel drops it first; so are the inodes of files that were used (2 KiB
+		# each: 200 MiB after a run of 100,000), which v1 does not name. v1 has the groups below it in total_ alone
+		cache = sum(int(stats.get('total_' + name, stats.get(name, 0))) for name in ('inactive_file', 'active_file', 'slab_reclaimable'))
 		# v2 (above memory.high it slows a process down until it stands still), then v1
 		group = min(left('memory.max', 'memory.current', cache), left('memory.high', 'memory.current', cache),
 			left('memory.limit_in_bytes', 'memory.usage_in_bytes', cache))
@@ -2051,13 +2059,15 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		writers, readers = (count - 1, count - 1) if tuning else simultaneous_split(count, write_count)
 		return space_needed(modes, file_size, file_count, count, directories, writers, readers, mountinfo, scan)
 
-	def memory_needed(count, margin=MEMORY_MARGIN):
-		# by the pass that takes the most (a layout pass has only the workers whose files are not there), and by the test
-		# files where they are in memory themselves
+	def workers_need(count, margin=MEMORY_MARGIN):
+		# by the pass that takes the most (a layout pass has only the workers whose files are not there)
 		laying_out = sum(1 for _, wrong, _ in scan[:count] if wrong)
-		workers = max(count * worker_needs(modes, margin=margin), laying_out * worker_needs([*modes, 'layout'], margin=margin))
+		return max(count * worker_needs(modes, margin=margin), laying_out * worker_needs([*modes, 'layout'], margin=margin))
+
+	def memory_needed(count):
+		# with the test files where they are in memory themselves
 		needed = space(count)[0] if in_memory else {}
-		return workers + sum(needed[d] for d in in_memory)
+		return workers_need(count) + sum(needed[d] for d in in_memory)
 
 	memory, swap, limited = available_memory(mountinfo)
 	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
@@ -2068,9 +2078,13 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
 		# simultaneous mode keeps a writer and a reader
 		fewest = 2 if 'simultaneous' in modes else 1
-		if memory_needed(fewest, margin=1) > memory + swap:
-			tl.teeerror(f"Not even {fewest} process{'es' if fewest > 1 else ''} would fit. Nothing was written. "
-				"Reduce -fs or -fc, or give -bs (such as -bs 1m), with which a process holds far less than a file.")
+		# refused is only what cannot go well: what is in use now may make room (macOS swaps; ZFS's cache, which Linux does not
+		# count as available, shrinks), but not beyond the whole machine, or a limit
+		if workers_need(fewest, margin=1) > (memory if limited else whole_memory()) + swap:
+			tl.teeerror(f"Not even {fewest} process{'es' if fewest > 1 else ''} would fit into "
+				f"{'what that limit leaves' if limited else 'all the memory of this machine'}. Nothing was written. " + (
+				"Reduce -fs or -fc, or give -bs (such as -bs 1m), with which a process holds far less than a file."
+				if block_size is None else "Reduce -bs or -fc."))
 			sys.exit(1)
 		# as many as fit: a smaller count runs the same first workers, on the same files
 		fitting_count = next((count for count in range(process_count, fewest, -1) if memory_needed(count) <= memory + swap), fewest)
@@ -2097,10 +2111,10 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	largest_worker_run = process_count if any(mode in WORKER_FILE_MODES for mode in modes) else 0
 	return process_count, notes
 
-def run_iotest(options, tl=None, tuning_attempt=False, notes=None, simultaneous_write_count=None, **settings):
+def run_iotest(options, tl=None, tuning_attempt=False, notes=None, simultaneous_write_count=None, simultaneous_layout_workers=None, **settings):
 	# one run (run_passes() names the settings). notes: check_run()'s, when a tuning has asked it for all its runs. With
 	# -cl the run's test files are deleted however it ends: done, failed or stopped, but not when a check refused it, before
-	# anything was written
+	# anything was written. simultaneous_layout_workers is accepted and ignored, as in main()
 	if options.stealth:
 		options = options.replace(quiet=True, no_report=True)
 	if not tl:
@@ -2127,8 +2141,9 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 	# read before the tuning override below: attempts must keep the digits off the JSON's stdout too
 	json_to_stdout = options.json_path == '-'
 	if tuning_attempt:
-		# an attempt only feeds the tuner: no report files, no short reports, no timeline
+		# an attempt only feeds the tuner: no report files, no short reports, no timeline, and check_run() has shown its notes
 		options = options.replace(no_report=True, message_end_point_address=None, json_path=None, timeline=False)
+		notes = [], []
 	started = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
 	file_size = int(options.file_size)
 	modes = options.modes
@@ -2183,6 +2198,8 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 		run_processes(processes)
 		genTime = time.perf_counter() - genStartTime
 		genSpeed = sum(p.result or 0 for p in processes)
+		# each holds two open files for as long as it is there (allow_open_files() counts those of one pass)
+		processes.clear()
 		if genSpeed > 0:
 			genTimeCalc = buffer_size * gen_benchmark_workers / genSpeed
 		else:
@@ -2543,10 +2560,14 @@ def tune_for_targets(options, tl, write_target, read_target):
 	# asked once for every run of the tuning, which has at most this many processes
 	process_count, notes = check_run(options, tl, scan_run_files(options), tuning=True)
 	targets = {role: target for role, target in (('write', write_target), ('read', read_target)) if target}
-	tune = tune_simultaneous if 'simultaneous' in options.modes else tune_process_count
+	options = options.replace(process_count=process_count)
+	if 'simultaneous' in options.modes:
+		# only its final run comes to files that stay, and cleans them up
+		tune_simultaneous(options, tl, targets, {'notes': notes})
+		return
 	try:
 		# clean up once at the end, not in each run: a read attempt would have to lay its files out again
-		tune(options.replace(process_count=process_count, cleanup=False), tl, targets, {'notes': notes})
+		tune_process_count(options.replace(cleanup=False), tl, targets, {'notes': notes})
 	finally:
 		if options.cleanup:
 			to_the_end(cleanup_run, options, process_count)

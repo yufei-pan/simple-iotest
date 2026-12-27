@@ -250,16 +250,17 @@ def test_a_stealth_run_that_goes_well_says_nothing(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ulimit")
 def test_a_run_raises_the_limit_on_open_files_as_far_as_it_needs(tmp_path):
-    # 24 workers take 72 in the main process. With 3.73.0 about 500 workers reached the usual 1024
+    # 40 workers take 120 in the main process, and nothing is left of those of the generation benchmark, which took 80. With
+    # 3.73.0 about 500 workers reached the usual 1024
     import resource
     hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     code = ("import resource, sys, iotest; sys.argv = ['iotest'] + %r; iotest.climain(); "
             "print('limits', *resource.getrlimit(resource.RLIMIT_NOFILE))" % (
-                ["-fs", "1k", "-fc", "1", "-pc", "24", "-bt", "1", "-nl", "-nr", "-z", "-d", str(tmp_path / "w"), "write"],))
+                ["-fs", "1k", "-fc", "1", "-pc", "40", "-bt", "1", "-nl", "-nr", "-z", "-d", str(tmp_path / "w"), "write", "read"],))
     proc = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                           check=False, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, hard)))
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert f"limits {3 * 24 + 64} {hard}" in proc.stdout
+    assert f"limits {3 * 40 + 64} {hard}" in proc.stdout
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ulimit")

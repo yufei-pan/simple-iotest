@@ -409,6 +409,38 @@ def test_a_killed_run_leaves_no_process_after_its_pass(started_run, tmp_path):
     assert all_gone(pids, 60)
 
 
+# the second of two workers waits with 5 MiB, of which its pipe holds 64 KiB, until it is its turn, which never comes
+A_RESULT_THAT_WAITS = """
+import multiprocessing, time, iotest
+
+def worker(file_count, file_size, directory, mode, counter, *args):
+    print("done", flush=True)
+    if counter == "0000":
+        time.sleep(3600)
+    return bytes(5 * 2**20)
+
+iotest.worker = worker
+multiprocessing.set_start_method("fork")
+iotest.climain()
+"""
+
+
+@posix_only
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGINT", pytest.param("SIGKILL", marks=pytest.mark.skipif(
+    sys.version_info < (3, 8), reason="multiprocessing.parent_process() came with Python 3.8"))])
+def test_a_run_that_ends_while_a_result_waits_leaves_no_process(started_run, tmp_path, signame):
+    proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(tmp_path / "w"), "write", program=A_RESULT_THAT_WAITS)
+    assert both_say(proc, "done")
+    # the second is at its hand-over by then
+    time.sleep(0.5)
+    pids.update(descendants(proc.pid))
+    send(proc, signame)
+    if signame == "SIGKILL":
+        assert all_gone(pids)
+    else:
+        assert_stopped(proc, pids, signame)
+
+
 # a machine that has no thread left (ulimit -u, a container's limit on processes)
 NO_THREAD_LEFT = """
 import multiprocessing, threading, iotest

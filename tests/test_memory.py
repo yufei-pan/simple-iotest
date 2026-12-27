@@ -1,4 +1,5 @@
 import math
+import multiprocessing
 import os
 import re
 import subprocess
@@ -9,6 +10,7 @@ import types
 import pytest
 
 MiB = 2**20
+GiB = 2**30
 
 
 def traced_peak(fn, *args, **kwargs):
@@ -48,7 +50,9 @@ def test_almost_urandom_chunks_continue_the_stream(iotest_mod, monkeypatch):
 def test_generation_benchmark_holds_one_copy(iotest_mod, monkeypatch):
     monkeypatch.setattr(iotest_mod, "GEN_CHUNK", 1 * MiB, raising=False)
     # 3 generations; keeping the previous buffer alive while making the next is 2-3x
-    peak = traced_peak(iotest_mod.benchmarkGenSpeed, 8 * MiB, 3, False, 60)
+    speeds = []
+    peak = traced_peak(lambda: speeds.append(iotest_mod.benchmarkGenSpeed(8 * MiB, 3, False, 60)))
+    assert speeds[0] > 0
     assert peak < 1.5 * 8 * MiB
 
 
@@ -138,22 +142,30 @@ def test_memory_guard_counts_read_buffers_and_the_layout_before_them(run_main, i
     assert result["process_count"] == expected_pc
 
 
-@pytest.mark.parametrize("modes,process_count,fewest", [(["write"], 4, "1 process"), (["simultaneous"], 4, "2 processes")])
-def test_a_run_whose_fewest_workers_do_not_fit_is_refused(run_main, work_dir, memory_left, rec_tl, modes, process_count, fewest):
+@pytest.mark.parametrize("limited,into", [(False, "all the memory of this machine"), (True, "what that limit leaves")])
+@pytest.mark.parametrize("modes,block_size,fewest,advice", [
+    (["write"], None, "1 process", "Reduce -fs or -fc, or give -bs (such as -bs 1m)"), (["simultaneous"], None, "2 processes", "Reduce -fs or -fc"),
+    (["write"], 199 * MiB, "1 process", "Reduce -bs or -fc.")])
+def test_a_run_that_cannot_fit_is_refused(run_main, iotest_mod, work_dir, monkeypatch, memory_left, rec_tl, modes, block_size, fewest, advice,
+                                          limited, into):
     # 3.73.0 warned, waited 15 s and went on: a process of 200 GiB takes a machine down as well as 36 of 3 GiB
-    sleeps = memory_left(100 * MiB, 100 * MiB)
+    monkeypatch.setattr(iotest_mod, "whole_memory", lambda: GiB if limited else 100 * MiB)
+    sleeps = memory_left(100 * MiB, 100 * MiB, limited)
     with pytest.raises(SystemExit) as exit_info:
-        run_main(modes, process_count=process_count, file_size=200 * MiB, tl=rec_tl)
+        run_main(modes, process_count=4, file_size=200 * MiB, block_size=block_size, tl=rec_tl)
     assert exit_info.value.code == 1
-    assert any(m.startswith(f"Not even {fewest} would fit. Nothing was written. Reduce -fs or -fc, or give -bs") for m in rec_tl.printed)
+    assert any(m.startswith(f"Not even {fewest} would fit into {into}. Nothing was written. {advice}") for m in rec_tl.printed)
     assert list(work_dir.iterdir()) == [] and sleeps == []
 
 
-def test_a_run_that_fits_with_the_swap_is_warned_not_refused(run_main, memory_left, rec_tl):
-    # the file fits, its margin does not
-    sleeps = memory_left(1 * MiB, 32 * MiB)
-    result = run_main(["write"], file_size=8 * MiB, tl=rec_tl)
+@pytest.mark.parametrize("swap", [0, 32 * MiB])
+def test_a_run_that_the_machine_has_the_memory_for_is_warned_not_refused(run_main, iotest_mod, monkeypatch, memory_left, rec_tl, swap):
+    # what is in use now may make room: a Mac swaps, and Linux does not count ZFS's cache as available
+    monkeypatch.setattr(iotest_mod, "whole_memory", lambda: GiB)
+    sleeps = memory_left(1 * MiB, swap)
+    result = run_main(["write"], process_count=4, file_size=8 * MiB, tl=rec_tl)
     assert result["process_count"] == 1
+    assert not any("Not even" in m for m in rec_tl.printed)
     assert sleeps[0] == 15
 
 
@@ -211,19 +223,35 @@ def test_this_mac_says_what_it_has(iotest_mod):
     memory, swap = iotest_mod.read_meminfo()
     whole = int(subprocess.run(["sysctl", "-n", "hw.memsize"], stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout)
     assert 0 < memory < whole and swap == 0
+    assert iotest_mod.whole_memory() == whole
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux's /proc/meminfo")
 def test_this_linux_says_what_it_has(iotest_mod):
     memory, swap = iotest_mod.read_meminfo()
-    assert 0 < memory < os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") and swap >= 0
+    assert 0 < memory < iotest_mod.whole_memory() < math.inf and swap >= 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="opens a file in the place of Linux's")
+def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path):
+    # neither what is free without the caches, nor the swap that is there in all
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 900 kB\nMemFree: 100 kB\nMemAvailable: 500 kB\nSwapTotal: 800 kB\nSwapFree: 700 kB\nHugePages_Total: 0\n")
+    monkeypatch.setattr(iotest_mod.sys, "platform", "linux")
+    monkeypatch.setattr(iotest_mod, "open", lambda path: open(str(meminfo) if path == "/proc/meminfo" else path), raising=False)
+    assert iotest_mod.read_meminfo() == (500 * 1024, 700 * 1024)
+
+
+def test_a_worker_counts_beside_its_test_data(iotest_mod):
+    own = 24 if multiprocessing.get_start_method() == "spawn" else 8
+    assert iotest_mod.memory_per_process(["index"], 2**30, 0) == own * MiB
+    assert iotest_mod.memory_per_process(["write"], 10 * MiB, 0) == pytest.approx((own + 12) * MiB)
 
 
 V2_MOUNT = "35 24 0:30 / {point} rw,nosuid shared:9 - cgroup2 cgroup2 rw,nsdelegate"
 V1_MOUNTS = ["30 24 0:26 {root} {point}/cpu,cpuacct rw,nosuid shared:10 - cgroup cgroup rw,cpuacct,cpu",
              "31 24 0:27 {root} {point}/memory rw,nosuid shared:11 - cgroup cgroup rw,memory"]
 V1_NO_LIMIT = 9223372036854771712
-GiB = 2**30
 
 
 @pytest.fixture
@@ -249,7 +277,7 @@ def control_groups(iotest_mod, monkeypatch, tmp_path):
 
 def v2(maximum, current, swap_max="max", swap_current=0, cache=0, high="max"):
     return {"memory.max": maximum, "memory.current": current, "memory.high": high, "memory.swap.max": swap_max,
-            "memory.swap.current": swap_current, "memory.stat": f"anon 5\ninactive_file {cache}\nactive_file {cache}"}
+            "memory.swap.current": swap_current, "memory.stat": f"anon 5\ninactive_file {cache}\nactive_file {cache}\nslab_reclaimable {cache}"}
 
 
 def v1(limit, usage, memsw_limit=V1_NO_LIMIT, memsw_usage=0, cache=0):
@@ -266,8 +294,8 @@ posix_paths = pytest.mark.skipif(sys.platform == "win32", reason="control groups
 @pytest.mark.parametrize("groups,expected", [
     # no limit anywhere, as on a host without a batch system
     ({"a": v2("max", GiB), "a/b": v2("max", GiB)}, (64 * GiB, 16 * GiB, False)),
-    # the process's own group: what it has left, its file cache included, and what it may swap
-    ({"a": v2("max", GiB), "a/b": v2(4 * GiB, 2 * GiB, 1 * GiB, 0, cache=GiB // 4)}, (2.5 * GiB, 1 * GiB, True)),
+    # the process's own group: what it has left, its caches of files and of their inodes included, and what it may swap
+    ({"a": v2("max", GiB), "a/b": v2(4 * GiB, 2 * GiB, 1 * GiB, 0, cache=GiB // 4)}, (2.75 * GiB, 1 * GiB, True)),
     # a group above it, whose use counts what the other groups in it take
     ({"a": v2(8 * GiB, 7 * GiB, 0), "a/b": v2(4 * GiB, 0)}, (1 * GiB, 0, True)),
     # above memory.high a process is slowed down until it stands still
@@ -316,7 +344,7 @@ def test_a_cgroup_v1_without_swap_accounting_leaves_the_hosts_swap(control_group
     ("0::/", V2_MOUNT.replace("{point}", "{point}/memory"), "/"),
 ])
 def test_a_container_that_sees_only_its_own_group(control_groups, line, mount, root):
-    files = dict(v1(4 * GiB, 1 * GiB), **v2("max", 0)) if "memory:" in line else v2(4 * GiB, 1 * GiB)
+    files = v1(4 * GiB, 1 * GiB) if "memory:" in line else v2(4 * GiB, 1 * GiB)
     assert control_groups([line], [mount], {"memory": files}, root=root) == (3 * GiB, 16 * GiB, True)
 
 

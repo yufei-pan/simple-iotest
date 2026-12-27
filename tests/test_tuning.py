@@ -427,12 +427,28 @@ def test_a_tuning_without_a_final_run_says_what_makes_its_figures_too_good(iotes
     # -nr or -S, and no -j, -tl or -addr
     monkeypatch.setattr(iotest_mod, "dedup_warning", lambda directory, mountinfo_lines: "may deduplicate")
     monkeypatch.setattr(iotest_mod, "cache_warning", lambda directory, mountinfo_lines: "may come from a cache")
+    # tmp_path can be on a tmpfs, which has a warning of its own
+    monkeypatch.setattr(iotest_mod, "memory_warning", lambda directory, mountinfo_lines: None)
     options = iotest_mod.RunOptions(file_size=1024, file_count=1, process_count=2, directories=str(work_dir),
         modes=["write", "read"], zeros=True, no_report=True, benchmark_time=1)
     iotest_mod.tune_for_targets(options, rec_tl, 1, 1)
     # once, before the first attempt
     assert rec_tl.logged[:2] == ["may deduplicate", "may come from a cache"]
-    assert not any("may " in m for m in rec_tl.logged[2:])
+    assert not any("may " in m for m in rec_tl.logged[2:] + rec_tl.printed)
+
+
+@pytest.mark.parametrize("reaches", [True, False])
+def test_a_tuned_simultaneous_run_cleans_up_only_what_it_came_to_write(iotest_mod, run_main, work_dir, rec_tl, reaches):
+    # its attempts write no plain files: the write pass before is in its final run alone, which there is none of when it gives up
+    run_main(["write"], process_count=2, file_count=2)
+    options = iotest_mod.RunOptions(file_size=1024, file_count=2, process_count=2, directories=str(work_dir), modes=["write", "simultaneous"],
+        zeros=True, no_report=False, benchmark_time=1, cleanup=True)
+    if reaches:
+        iotest_mod.tune_for_targets(options, rec_tl, 1, None)
+    else:
+        with pytest.raises(SystemExit):
+            iotest_mod.tune_for_targets(options, rec_tl, 2**50, None)
+    assert len(list(work_dir.rglob("temp_*.bin"))) == (0 if reaches else 4)
 
 
 def test_simul_tuning_cannot_measure_exits(iotest_mod, work_dir, rec_tl, monkeypatch):

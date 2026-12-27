@@ -1,7 +1,9 @@
 import json
 import multiprocessing
+import os
 import subprocess
 import sys
+import time
 import warnings
 from pathlib import Path
 
@@ -90,13 +92,15 @@ def spy_processes(iotest_mod, monkeypatch):
 @pytest.fixture
 def memory_left(iotest_mod, monkeypatch):
     # what a run finds of memory and swap, whatever the machine or its container has. The pause of the warning is skipped:
-    # returned are the main process's sleeps (the sleeps of forked workers land in their own copies)
+    # returned are the main process's sleeps. Forked workers sleep as ever: one that did not would spin at its start barrier
     def _left(memory, swap=0, limited=False):
         monkeypatch.setattr(iotest_mod, "available_memory", lambda mountinfo_lines: (int(memory), int(swap), limited))
-        monkeypatch.setattr(iotest_mod.time, "sleep", sleeps.append)
+        monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: sleeps.append(s) if os.getpid() == own_pid else real_sleep(s))
         return sleeps
 
-    sleeps = []
+    sleeps, own_pid, real_sleep = [], os.getpid(), time.sleep
+    # as on a disk, also where tmp_path is on a tmpfs, whose files count as memory
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: [])
     return _left
 
 

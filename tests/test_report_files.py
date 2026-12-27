@@ -122,14 +122,16 @@ def test_cli_the_benchmark_mode_ends_well_whatever_stdout_can_show(tmp_path, enc
 
 @linux_only
 @pytest.mark.skipif(sys.version_info < (3, 7), reason="Python 3.6 cannot do that")
-def test_cli_a_directory_name_that_stdout_cannot_show_ends_no_run(tmp_path):
+# the second is how Python has it in the C and POSIX locales (cron): the bytes that the name has
+@pytest.mark.parametrize("errors,shown", [("strict", rb"/data\udcff/"), ("surrogateescape", b"/data\xff/")])
+def test_cli_a_directory_name_that_stdout_cannot_show_ends_no_run(tmp_path, errors, shown):
     # both passes ran, and then the report could not be printed: no result files, no -cl. -v: the workers print it too
     d = tmp_path / ("data" + UNDECODABLE)
     proc = subprocess.run([sys.executable, str(MODULE), "-v", "-fs", "1k", "-fc", "2", "-pc", "1", "-d", str(d), "-nl", "-bt", "1", "-cl",
                            "write", "read"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-                          env=dict(os.environ, PYTHONIOENCODING="utf-8:strict"))
+                          env=dict(os.environ, PYTHONIOENCODING="utf-8:" + errors))
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert b"Results written to " in proc.stdout and rb"/data\udcff/" in proc.stdout
+    assert b"Results written to " in proc.stdout and shown in proc.stdout
     assert proc.stdout.count(b"\tFile ") == 4
     assert [p.name.startswith("iotest_") for p in d.iterdir()] == [True, True]
 
