@@ -74,14 +74,52 @@ def test_main_skips_the_warning_with_unique(run_main, work_dir, rec_tl, iotest_m
     lines = [ROOT, mountinfo_line(os.path.realpath(work_dir), "nfs4", "server:/export")]
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
     run_main(["write"], tl=rec_tl, unique=True)
-    assert not any("nfs4" in m for m in rec_tl.messages)
+    assert not any("deduplicate" in m for m in rec_tl.messages)
 
 
 def test_modes_that_write_nothing_skip_dedup_detection(run_main, work_dir, rec_tl, iotest_mod, monkeypatch):
     lines = [ROOT, mountinfo_line(os.path.realpath(work_dir), "nfs4", "server:/export")]
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
     run_main(["index"], tl=rec_tl)
-    assert not any("nfs4" in m for m in rec_tl.messages)
+    assert not any("deduplicate" in m for m in rec_tl.messages)
+
+
+# ---------------------------------------------------------------------------
+# files that never reach a disk
+# ---------------------------------------------------------------------------
+
+THOSE_OF_MEMORY = "the figures are those of memory. To measure the disks, give a directory on them (-d)."
+
+
+@pytest.mark.parametrize("fstype,options,reason", [
+    ("tmpfs", "rw,size=1048576k", "is on tmpfs, which keeps its files in memory"),
+    ("ramfs", "rw", "is on ramfs, which keeps its files in memory"),
+    # the root of some containers: podman's option, and the newer kernels' word for it
+    ("overlay", "rw,lowerdir=/l,upperdir=/u,workdir=/w,volatile", "is on an overlay mounted volatile, where fsync does nothing"),
+    ("overlay", "rw,lowerdir=/l,upperdir=/u,workdir=/w,fsync=volatile", "is on an overlay mounted volatile, where fsync does nothing"),
+    ("overlay", "rw,lowerdir=/l,upperdir=/volatile,workdir=/w", None),
+    ("ext4", "rw", None)])
+def test_a_directory_whose_files_stay_in_memory_is_named(iotest_mod, fstype, options, reason):
+    lines = [ROOT, f"37 36 0:51 / /mnt/fast rw,relatime - {fstype} none {options}"]
+    warning = iotest_mod.memory_warning("/mnt/fast/run1", lines)
+    assert warning == (None if reason is None else f"Warning! /mnt/fast/run1 {reason}: {THOSE_OF_MEMORY}")
+
+
+@pytest.mark.parametrize("modes,sections", [(["write", "index"], ["write", "index"]), (["meta"], ["meta_create", "meta_unlink"])])
+def test_every_section_says_that_its_files_stay_in_memory(run_main, iotest_mod, work_dir, rec_tl, monkeypatch, modes, sections):
+    lines = [ROOT, mountinfo_line(os.path.realpath(work_dir), "tmpfs", "none")]
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
+    run_main(modes, tl=rec_tl)
+    assert len([m for m in rec_tl.logged if THOSE_OF_MEMORY in m]) == 1
+    for key in sections:
+        assert THOSE_OF_MEMORY in report_section(rec_tl, key)
+
+
+def test_the_benchmark_mode_has_no_files_to_warn_about(run_main, iotest_mod, work_dir, rec_tl, monkeypatch):
+    lines = [ROOT, mountinfo_line(os.path.realpath(work_dir), "tmpfs", "none")]
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
+    run_main(["benchmark"], tl=rec_tl)
+    assert not any(THOSE_OF_MEMORY in m for m in rec_tl.messages)
 
 
 # ---------------------------------------------------------------------------

@@ -88,7 +88,7 @@ def test_explicit_timeline_is_written_with_no_report_and_stealth(run_main, work_
 
 
 def test_cli_timeline_with_no_report(tmp_path):
-    # a fresh interpreter with the platform's own start method: the records must reach the parent through the manager
+    # a fresh interpreter with the platform's own start method: the records must reach the parent
     work = tmp_path / "w"
     proc = subprocess.run([sys.executable, str(MODULE), "-fs", "1k", "-fc", "2", "-pc", "2", "-d", str(work), "-nl", "-nr",
                            "-z", "-bt", "1", "-tl", "write"],
@@ -105,50 +105,49 @@ def test_json_options_say_whether_the_timeline_was_on(run_main, rec_tl, tmp_path
     assert json.loads(path.read_text())["options"]["timeline"] is True
 
 
-def spy_worker_sinks(iotest_mod, spy_processes):
-    # the timeline argument each worker process is started with, by worker function
-    sinks = []
+def spy_worker_timelines(iotest_mod, spy_processes):
+    # the timeline argument that each worker process is started with
+    asked_for = []
 
     def spy(target, args):
         if target is iotest_mod.worker:
             bound = inspect.signature(target).bind(*args)
-            sinks.append((target.__name__, bound.arguments.get("timeline")))
+            asked_for.append(bound.arguments["timeline"])
 
     spy_processes(spy)
-    return sinks
+    return asked_for
 
 
 @pytest.mark.parametrize("timeline", [False, True])
-def test_workers_get_a_timeline_sink_only_with_timeline(run_main, iotest_mod, spy_processes, rec_tl, timeline):
-    sinks = spy_worker_sinks(iotest_mod, spy_processes)
+def test_workers_record_a_timeline_only_with_timeline(run_main, iotest_mod, spy_processes, rec_tl, timeline):
+    asked_for = spy_worker_timelines(iotest_mod, spy_processes)
     run_main(["write", "simultaneous", "meta"], process_count=2, tl=rec_tl, no_report=False, timeline=timeline)
     # write 2 + simultaneous 1 + 1 + meta 3 x 2
-    assert len(sinks) == 10
-    assert all((sink is not None) == timeline for _, sink in sinks)
+    assert len(asked_for) == 10
+    assert all(asked == timeline for asked in asked_for)
 
 
 def test_tuning_attempts_record_no_timeline_but_the_final_run_does(iotest_mod, work_dir, rec_tl, spy_processes):
-    sinks = spy_worker_sinks(iotest_mod, spy_processes)
+    asked_for = spy_worker_timelines(iotest_mod, spy_processes)
     # pc=2 with a 1 B/s target: an attempt at 2, one at 1, then the final run at 1, which -nr does not skip
     # because the timeline asks for a file
     options = iotest_mod.RunOptions(file_size=1024, file_count=1, process_count=2, directories=str(work_dir),
         modes=["write"], zeros=True, no_report=True, benchmark_time=1, timeline=True)
     iotest_mod.tune_for_targets(options, rec_tl, 1, None)
-    assert [sink is not None for _, sink in sinks] == [False, False, False, True]
+    assert asked_for == [False, False, False, True]
     assert len(read_ops(work_dir)) == 1
 
 
-def test_worker_without_a_sink_records_nothing(iotest_mod, work_dir, monkeypatch):
+def test_a_worker_without_a_timeline_records_none(iotest_mod, work_dir, monkeypatch):
     def no_timeline(*args, **kwargs):
         raise AssertionError("a timeline was recorded without --timeline")
 
     monkeypatch.setattr(iotest_mod, "OpTimeline", no_timeline)
-    results = []
-    iotest_mod.worker(2, 1024, str(work_dir), results, "write", "0", True, True, 0)
-    iotest_mod.worker(2, 1024, str(work_dir), results, "write", "0", True, True, 0, simultaneous_run_id="t")
-    # one results record each
-    assert len(results) == 2
-    assert len(list(iotest_mod.result_samples(results))) == 4
+    came_back = [iotest_mod.worker(2, 1024, str(work_dir), "write", "0", True, True, 0),
+                 iotest_mod.worker(2, 1024, str(work_dir), "write", "0", True, True, 0, simultaneous_run_id="t")]
+    # a results record each
+    assert [timeline for _, _, timeline in came_back] == [None, None]
+    assert len(list(iotest_mod.result_samples([record for record, _, _ in came_back]))) == 4
 
 
 def unpack(record):
@@ -160,9 +159,7 @@ def unpack(record):
 
 
 def test_worker_hands_over_one_compact_record(iotest_mod, work_dir):
-    sink = []
-    iotest_mod.worker(3, 1024, str(work_dir), [], "comprehensive", "0", True, True, 0, timeline=sink)
-    (record,) = sink
+    _, _, record = iotest_mod.worker(3, 1024, str(work_dir), "comprehensive", "0", True, True, 0, timeline=True)
     counter, ops, file_indexes, starts, durations, errors = unpack(record)
     assert counter == "0" and errors == {}
     assert [iotest_mod.OP_NAMES[code] for code in ops] == ["write", "move", "stat", "read"] * 3
@@ -219,43 +216,6 @@ def test_write_timeline_merges_compact_records_into_the_old_format(iotest_mod):
     out = io.StringIO()
     iotest_mod.write_timeline(synthetic_passes(iotest_mod))(out)
     assert out.getvalue() == EXPECTED_TIMELINE
-
-
-def test_collect_timeline_fetches_once_and_empties_the_manager_list(iotest_mod):
-    class FakeProxy(list):
-        fetches = 0
-
-        def __getitem__(self, index):
-            FakeProxy.fetches += 1
-            return list.__getitem__(self, index)
-
-    proxy = FakeProxy(["a", "b"])
-    passes = []
-    iotest_mod.collect_timeline(passes, proxy, 1, "write")
-    assert passes == [(1, "write", ["a", "b"])]
-    assert FakeProxy.fetches == 1
-    assert proxy == []
-    # without --timeline there is no list to fetch
-    iotest_mod.collect_timeline(None, None, 2, "write")
-
-
-class FailingSink:
-    def append(self, record):
-        raise OSError("timeline hand-over failed")
-
-
-@pytest.mark.parametrize("role", [None, "write", "read"])
-def test_a_failed_timeline_hand_over_comes_before_the_results(iotest_mod, work_dir, role):
-    # the parent counts every op of a worker that exits non-zero as failed, so its results must not have arrived
-    results = []
-    with pytest.raises(OSError, match="hand-over"):
-        if role is None:
-            iotest_mod.worker(3, 1024, str(work_dir), results, "write", "0000", True, True, 0, timeline=FailingSink())
-        else:
-            iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
-            iotest_mod.worker(3, 1024, str(work_dir), results, role, "0000", True, True, 0, timeline=FailingSink(),
-                simultaneous_run_id="t")
-    assert results == []
 
 
 @pytest.mark.patches_workers

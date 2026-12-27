@@ -32,6 +32,17 @@ def test_fadvise_runs_after_fsync_and_not_before_the_write(iotest_mod, tmp_path,
     assert calls == ["write", "fsync", "fadvise"]
 
 
+def test_the_whole_file_leaves_the_page_cache(iotest_mod, tmp_path, monkeypatch):
+    # asked for by its size, Linux 4.7 to 4.15 keeps a last page that the file does not fill: 0 means up to the end
+    if not hasattr(os, "posix_fadvise"):
+        pytest.skip("no os.posix_fadvise here")
+    asked = []
+    monkeypatch.setattr(iotest_mod.os, "posix_fadvise", lambda fd, *what: asked.append(what))
+    iotest_mod.create_file(str(tmp_path / "f.bin"), b"\x01" * 100, 100, quiet=True)
+    iotest_mod.read_file(str(tmp_path / "f.bin"), 100, quiet=True)
+    assert asked == [(0, 0, os.POSIX_FADV_DONTNEED)] * 2
+
+
 def test_fadvise_is_not_part_of_the_timed_write(iotest_mod, tmp_path, monkeypatch):
     if not hasattr(os, "posix_fadvise"):
         pytest.skip("no os.posix_fadvise here")
@@ -71,17 +82,15 @@ def test_f_nocache_is_skipped_without_the_constant(iotest_mod, tmp_path, monkeyp
 
 
 def test_late_worker_is_recorded(iotest_mod, work_dir):
-    late = []
     start = iotest_mod.shared_clock() - 5
-    iotest_mod.worker(1, 1024, str(work_dir), [], "write", "0", True, True, start, False, late)
-    assert len(late) == 1 and late[0] >= 5
+    _, late, _ = iotest_mod.worker(1, 1024, str(work_dir), "write", "0", True, True, start)
+    assert late >= 5
 
 
 def test_punctual_worker_is_not_recorded(iotest_mod, work_dir):
-    late = []
     start = iotest_mod.shared_clock() + 0.3
-    iotest_mod.worker(1, 1024, str(work_dir), [], "write", "0", True, True, start, False, late)
-    assert late == []
+    _, late, _ = iotest_mod.worker(1, 1024, str(work_dir), "write", "0", True, True, start)
+    assert late is None
 
 
 def make_late(iotest_mod, monkeypatch, seconds=5):
@@ -89,7 +98,8 @@ def make_late(iotest_mod, monkeypatch, seconds=5):
 
     def late_worker(*args):
         args = list(args)
-        args[8] -= seconds
+        # thread_start_time
+        args[7] -= seconds
         return real_worker(*args)
 
     monkeypatch.setattr(iotest_mod, "worker", late_worker)
@@ -232,8 +242,9 @@ def test_what_a_worker_does_after_its_last_op_is_not_in_the_pass_time(run_main, 
     real = iotest_mod.worker
 
     def worker(*args, **kwargs):
-        real(*args, **kwargs)
+        came_back = real(*args, **kwargs)
         time.sleep(1)
+        return came_back
 
     monkeypatch.setattr(iotest_mod, "worker", worker)
     result = run_main(modes, process_count=process_count, file_count=2)
@@ -292,7 +303,7 @@ def test_process_start_delay(iotest_mod):
 
 
 @pytest.mark.parametrize(
-    "modes,write_count,workers",
+    "modes,writers,workers",
     [
         (["read"], None, 6),
         (["random"], None, 6),
@@ -305,8 +316,8 @@ def test_process_start_delay(iotest_mod):
         (["index", "meta"], None, 0),
     ],
 )
-def test_read_buffer_workers(iotest_mod, modes, write_count, workers):
-    assert iotest_mod.read_buffer_workers(modes, 6, write_count) == workers
+def test_read_buffer_workers(iotest_mod, modes, writers, workers):
+    assert iotest_mod.read_buffer_workers(modes, 6, iotest_mod.simultaneous_split(6, writers)[1]) == workers
 
 
 def test_alloc_speed_sample_is_at_most_64_mib(iotest_mod):
@@ -357,11 +368,10 @@ def test_simultaneous_reader_allocates_its_buffer_before_the_start_barrier(iotes
     monkeypatch.setattr(iotest_mod, "bytearray", spy, raising=False)
     # the start goes in on shared_clock(); the worker's own clock is perf_counter()
     start, local_start = iotest_mod.shared_clock() + 0.3, iotest_mod.time.perf_counter() + 0.3
-    results = []
-    iotest_mod.worker(1, 4096, str(work_dir), results, "read", iotest_mod.worker_counter_name(0), True, True, start,
+    record, _, _ = iotest_mod.worker(1, 4096, str(work_dir), "read", iotest_mod.worker_counter_name(0), True, True, start,
         simultaneous_run_id="t")
     assert len(made_at) == 1 and made_at[0] < local_start
-    assert not [s for s in iotest_mod.result_samples(results) if isinstance(s, str)]
+    assert not [s for s in iotest_mod.result_samples([record]) if isinstance(s, str)]
 
 
 QUIET_MODES = ["write", "read", "random", "comprehensive", "index", "meta_create"]
@@ -371,10 +381,9 @@ QUIET_MODES = ["write", "read", "random", "comprehensive", "index", "meta_create
 def test_quiet_workers_build_no_per_op_log_line(iotest_mod, work_dir, monkeypatch, mode):
     # with -q (the default) a log line per op costs about as much as a fast metadata op, inside the timed pass
     if mode in ("read", "random"):
-        iotest_mod.worker(3, 1024, str(work_dir), [], "write", "0000", True, True, 0)
+        iotest_mod.worker(3, 1024, str(work_dir), "write", "0000", True, True, 0)
     monkeypatch.setattr(iotest_mod, "format_op", lambda *a: pytest.fail("a log line was built"))
-    results = []
-    iotest_mod.worker(3, 1024, str(work_dir), results, mode, "0000", True, True, 0)
+    results = [iotest_mod.worker(3, 1024, str(work_dir), mode, "0000", True, True, 0)[0]]
     assert not [s for s in iotest_mod.result_samples(results) if isinstance(s, str)]
 
 
@@ -382,14 +391,13 @@ def test_quiet_workers_build_no_per_op_log_line(iotest_mod, work_dir, monkeypatc
 def test_quiet_simultaneous_workers_build_no_per_op_log_line(iotest_mod, work_dir, monkeypatch, role):
     iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
     monkeypatch.setattr(iotest_mod, "format_op", lambda *a: pytest.fail("a log line was built"))
-    results = []
-    iotest_mod.worker(3, 1024, str(work_dir), results, role, "0000", True, True, 0, simultaneous_run_id="t")
+    results = [iotest_mod.worker(3, 1024, str(work_dir), role, "0000", True, True, 0, simultaneous_run_id="t")[0]]
     assert not [s for s in iotest_mod.result_samples(results) if isinstance(s, str)]
 
 
 def test_quiet_workers_print_a_progress_digit_every_tenth_of_their_files(iotest_mod, work_dir, capsys):
     # the control of the next test: a plain quiet worker prints its digits, each after a carriage return
-    iotest_mod.worker(3, 1024, str(work_dir), [], "write", "0000", True, True, 0)
+    iotest_mod.worker(3, 1024, str(work_dir), "write", "0000", True, True, 0)
     assert capsys.readouterr().out == "\r0\r1\r2"
 
 
@@ -397,7 +405,7 @@ def test_quiet_workers_print_a_progress_digit_every_tenth_of_their_files(iotest_
 def test_quiet_simultaneous_workers_print_no_progress_digits(iotest_mod, work_dir, capsys, role):
     iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
     capsys.readouterr()
-    iotest_mod.worker(3, 1024, str(work_dir), [], role, "0000", True, True, 0, simultaneous_run_id="t")
+    iotest_mod.worker(3, 1024, str(work_dir), role, "0000", True, True, 0, simultaneous_run_id="t")
     captured = capsys.readouterr()
     assert (captured.out, captured.err) == ("", "")
 
@@ -407,7 +415,7 @@ def test_simultaneous_workers_use_their_runs_tree_and_the_role_names(iotest_mod,
     # the layout leaves read_<i>.bin; a writer adds write_<i>.bin beside them, a reader adds nothing, and
     # neither touches the plain worker directory
     iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
-    iotest_mod.worker(3, 1024, str(work_dir), [], role, "0000", True, True, 0, simultaneous_run_id="t")
+    iotest_mod.worker(3, 1024, str(work_dir), role, "0000", True, True, 0, simultaneous_run_id="t")
     names = {f"read_{i}.bin" for i in (1, 2, 3)} | ({f"write_{i}.bin" for i in (1, 2, 3)} if role == "write" else set())
     assert {p.name for p in (work_dir / ".iotest_simul_t" / "worker_0000").iterdir()} == names
     assert [p.name for p in work_dir.iterdir()] == [".iotest_simul_t"]
@@ -424,7 +432,7 @@ def test_only_passes_that_may_write_make_a_write_call_per_file(iotest_mod, work_
         return real_partial(func, *args, **kwargs)
 
     monkeypatch.setattr(iotest_mod, "functools", types.SimpleNamespace(partial=partial))
-    iotest_mod.worker(3, 1024, str(work_dir), [], mode, "0000", True, True, 0)
+    iotest_mod.worker(3, 1024, str(work_dir), mode, "0000", True, True, 0)
     assert made == ([0, 1, 2] if writes else [])
 
 
@@ -433,13 +441,13 @@ def test_only_passes_that_may_write_make_a_write_call_per_file(iotest_mod, work_
 def test_verbose_workers_name_each_op(iotest_mod, work_dir, capsys, mode, verb):
     # read needs the files, and the meta passes the create's
     if mode == "read":
-        iotest_mod.worker(3, 1024, str(work_dir), [], "write", "0000", True, True, 0)
+        iotest_mod.worker(3, 1024, str(work_dir), "write", "0000", True, True, 0)
     if mode.startswith("meta_"):
-        iotest_mod.worker(3, 1024, str(work_dir), [], "meta_create", "0000", True, True, 0)
+        iotest_mod.worker(3, 1024, str(work_dir), "meta_create", "0000", True, True, 0)
         if mode == "meta_unlink":
-            iotest_mod.worker(3, 1024, str(work_dir), [], "meta_stat", "0000", True, True, 0)
+            iotest_mod.worker(3, 1024, str(work_dir), "meta_stat", "0000", True, True, 0)
     capsys.readouterr()
-    iotest_mod.worker(3, 1024, str(work_dir), [], mode, "0000", False, True, 0)
+    iotest_mod.worker(3, 1024, str(work_dir), mode, "0000", False, True, 0)
     lines = [line for line in capsys.readouterr().out.splitlines() if "\tFile " in line]
     assert len(lines) == 3
     assert all(re.search(r"\t%s\t\d+\.\d+(e-\d+)? s" % verb, line) for line in lines), lines
@@ -449,19 +457,18 @@ def test_verbose_workers_name_each_op(iotest_mod, work_dir, capsys, mode, verb):
 def test_verbose_simultaneous_workers_log_their_mode_ops_lateness_and_end(iotest_mod, work_dir, capsys, role, verb):
     iotest_mod.layout_worker(3, 1024, str(work_dir), "t", "0000", True, True)
     capsys.readouterr()
-    late = []
-    iotest_mod.worker(3, 1024, str(work_dir), [], role, "0000", False, True, iotest_mod.shared_clock() - 5,
-        late_starts=late, simultaneous_run_id="t")
+    _, late, _ = iotest_mod.worker(3, 1024, str(work_dir), role, "0000", False, True, iotest_mod.shared_clock() - 5,
+        simultaneous_run_id="t")
     lines = capsys.readouterr().out.splitlines()
     assert re.search(r"Worker 0000 scheduled to start at -\d+\.\d{4} later in %s mode\.\x1b" % role, lines[0])
-    assert len(late) == 1 and late[0] >= 5
+    assert late >= 5
     assert len([line for line in lines if "Worker 0000 started late, expected start time " in line]) == 1
     assert len([line for line in lines if "\tFile " in line and "\t%s\t" % verb in line]) == 3
     assert lines[-1].endswith("Worker 0000 finished.\x1b[0m")
 
 
 def test_verbose_workers_log_each_op_as_before(iotest_mod, work_dir, capsys):
-    iotest_mod.worker(12, 1024, str(work_dir), [], "meta_create", "0000", False, True, 0)
+    iotest_mod.worker(12, 1024, str(work_dir), "meta_create", "0000", False, True, 0)
     lines = [line for line in capsys.readouterr().out.splitlines() if "\tCreate\t" in line]
     assert len(lines) == 12
     path = iotest_mod.meta_file_path(str(work_dir), "0000", 0, 12)

@@ -111,6 +111,31 @@ def test_cli_in_an_undecodable_directory_exits_1_for_the_failed_op_only(tmp_path
     assert_result_files(d, str(d / "0000" / "temp_1.bin"))
 
 
+@pytest.mark.parametrize("encoding", ["ascii", "latin-1"])
+def test_cli_the_benchmark_mode_ends_well_whatever_stdout_can_show(tmp_path, encoding):
+    # as under cron with Python 3.6 and no locale. It printed a sign for "unlimited"
+    proc = subprocess.run([sys.executable, str(MODULE), "-fs", "1k", "-pc", "1", "-d", str(tmp_path), "-nl", "-nr", "-bt", "1", "benchmark"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, env=dict(os.environ, PYTHONIOENCODING=encoding))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert b"files * unlimited for 1s" in proc.stdout
+
+
+@linux_only
+@pytest.mark.skipif(sys.version_info < (3, 7), reason="Python 3.6 cannot do that")
+# the second is how Python has it in the C and POSIX locales (cron): the bytes that the name has
+@pytest.mark.parametrize("errors,shown", [("strict", rb"/data\udcff/"), ("surrogateescape", b"/data\xff/")])
+def test_cli_a_directory_name_that_stdout_cannot_show_ends_no_run(tmp_path, errors, shown):
+    # both passes ran, and then the report could not be printed: no result files, no -cl. -v: the workers print it too
+    d = tmp_path / ("data" + UNDECODABLE)
+    proc = subprocess.run([sys.executable, str(MODULE), "-v", "-fs", "1k", "-fc", "2", "-pc", "1", "-d", str(d), "-nl", "-bt", "1", "-cl",
+                           "write", "read"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                          env=dict(os.environ, PYTHONIOENCODING="utf-8:" + errors))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert b"Results written to " in proc.stdout and shown in proc.stdout
+    assert proc.stdout.count(b"\tFile ") == 4
+    assert [p.name.startswith("iotest_") for p in d.iterdir()] == [True, True]
+
+
 def test_long_directories_still_write_result_files(run_main, rec_tl, tmp_path):
     dirs = []
     for i in range(4):

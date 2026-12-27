@@ -9,50 +9,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: Python can do that on macOS, or somebody needs linked worker directories there in a `-d` that others can write in.
 - Approved: 2026-12-25, chief's decisions C1362 and C1363 (not the user's words; the user may reverse them): links are followed on macOS as on Linux, and what is left is a known limitation. Undo: "follow another user's link on macOS too, with one warning line".
 
-### Where fsync does nothing, figures are those of memory
-- Kind: deferred
-- What the operator sees: on an overlay mounted `volatile` (the root of some containers), `write` figures, and the `read` figures of `comprehensive`, are far above what the disk does, with no warning.
-- Why: the figures rest on fsync, and iotest does not look at mount options. A directory mounted into the container is not affected.
-- Revisit when: the next version. Say so, as for a cache that iotest cannot drop.
+### Where the hard limit on open files is 1024, about 330 processes are the most
+- Kind: known limitation
+- What the operator sees: with a hard limit of 1024 open files (`ulimit -n 1024` in a script sets the soft and the hard one) a run of more than about 330 processes ends in "Too many open files", before any figure; 3.73.0 ran about 500 there. With the usual limits (1024 soft, more than that hard) 3.74.0 raises the soft one by itself. Way out: a higher hard limit, or fewer processes.
+- Why: each process sends its results through a pipe of its own, one open file more than before (3 in place of 2). That took out a helper process on which a run could hang; one pipe for all would need a lock that a killed process keeps.
+- Revisit when: somebody runs more than 330 processes under such a limit.
+- Approved: 2026-12-27, chief's decision C1626 (not the user's words). The user did not ask for it. Undo: "one pipe for all processes, with its lock, in a later version".
 
-### A tuned run without a final run shows no cache or dedup warning
-- Kind: deferred
-- What the operator sees: `-wtpt`/`-rtpt` with `-nr` or `-S`, and none of `-j`, `-tl` and `-addr`, does not say that reads can come from a cache, or that the storage may deduplicate, so that the figures it tuned on may be too good.
-- Why: both warnings are left to the final run, and there is none.
-- Revisit when: the next version. Print them once, before the first attempt.
+### On Python 3.6 a `-d` whose name is not valid text ends the run in a traceback
+- Kind: known limitation
+- What the operator sees: in a UTF-8 locale and without `-S`, a traceback and exit 1 before any test file is written. From Python 3.7 the name is printed escaped.
+- Why: Python 3.6 cannot change how its stdout treats such text, and another stdout put in its place closes the first one's stream when it goes.
+- Revisit when: never by itself: Python 3.6 is past its end.
+- Approved: 2026-12-27, chief's decision C1626 (not the user's words). The user did not ask for it. Undo: "leave it a deferral".
 
-### With `-bs`, one missing file counts for every process in the memory check
+### On ZFS the memory check counts the memory that ZFS keeps as a cache (the ARC) as used
 - Kind: deferred
-- What the operator sees: a `read` run with `-bs` that has to write any of its files first is taken to need up to about 20 MiB more for every process. On a host short of memory it may warn and wait 15 seconds, or lower the process count, where the run would have fit.
-- Why: the check has one figure for all processes, and only those whose files are missing write.
-- Revisit when: the next version. Count the processes of the layout pass by themselves.
-
-### Tuned `simultaneous` writes its read files before the memory check
-- Kind: deferred
-- What the operator sees: `-wtpt`/`-rtpt` with `simultaneous` and files too large for the memory starts `-pc` minus 1 writing processes with no warning. They may swap, and when one is killed the run exits 1. 3.72.0 does the same.
-- Why: the tuner lays the files out before its first attempt, and the memory check is part of an attempt.
-- Revisit when: the next version. Check once, before the layout.
-
-### The memory check does not see the limit of a container or a batch job
-- Kind: deferred
-- What the operator sees: under a memory limit below what the host has free, there is no warning and no lower process count; workers are killed (`worker process exited with code -9`), and the run exits 1. 3.72.0 does the same.
-- Why: the check reads `/proc/meminfo` only.
-- Revisit when: the next version. Take the cgroup's limit into account.
-
-### About 500 processes and more need a higher `ulimit -n` than 1024
-- Kind: deferred
-- What the operator sees: `Too many open files` and tracebacks; empty worker directories can be left. `ulimit -n 4096` before the run helps. 3.72.0 does the same.
-- Why: every process takes two descriptors in the main one (one before Python 3.8), and iotest does not raise its soft limit.
-- Revisit when: the next version. Raise it to the hard limit at the start.
-
-### Text that stdout cannot show ends the run in a traceback
-- Kind: deferred
-- What the operator sees: `iotest benchmark` where stdout is ASCII or Latin-1 (Python 3.6 with no locale set, as under cron), or a `-d` whose name is not valid text: a traceback and exit 1, for several modes only after the passes, with result files missing. 3.72.0 does the same.
-- Why: the text is printed as it is.
-- Revisit when: the next version. Print "unlimited" for the sign, and escape what stdout cannot show.
-
-### With `-S -nl` a run can exit 1 without a message
-- Kind: deferred
-- What the operator sees: a run that fails (no free space, failed operations, a `-j` path that cannot be written, a target that no attempt reached) exits 1 without a word of why, on the console or in a log. 3.72.0 does the same.
-- Why: `-S` silences the console and `-nl` the log, errors included.
-- Revisit when: the next version. Under `-S`, print errors to stderr.
+- What the operator sees: where the ARC fills most of the memory, fewer processes than `-pc`, with a message, or the 15-second warning, though they would fit. 3.73.0 does the same. Way out: a smaller ARC for the time of the run (`zfs_arc_max`).
+- Why: Linux's MemAvailable leaves the ARC out, and how fast it shrinks under many workers has not been measured.
+- Revisit when: the next version: count `size` minus `c_min` of `/proc/spl/kstat/zfs/arcstats`, once it was tried on a machine with a full ARC.

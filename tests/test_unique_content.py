@@ -110,7 +110,7 @@ def test_stamps_do_not_repeat_when_a_pid_is_reused(iotest_mod, tmp_path):
     for name in ("run1", "run2"):
         d = tmp_path / name
         d.mkdir()
-        iotest_mod.worker(1, 4096, str(d), [], "write", "0", True, True, 0, True)
+        iotest_mod.worker(1, 4096, str(d), "write", "0", True, True, 0, True)
         dirs.append((d / "0" / "temp_1.bin").read_bytes())
     assert blocks(dirs[0]).isdisjoint(blocks(dirs[1]))
 
@@ -125,9 +125,9 @@ def test_unique_stamps_the_files_laid_out_for_a_read(run_main, work_dir):
 
 def test_unique_read_checks_each_file_once(iotest_mod, work_dir, monkeypatch):
     # the check runs inside the measured wall-clock window; read_file already does it
-    iotest_mod.worker(3, 4096, str(work_dir), [], "write", "0", True, True, 0)
+    iotest_mod.worker(3, 4096, str(work_dir), "write", "0", True, True, 0)
     calls = []
     real = iotest_mod.existing_size
     monkeypatch.setattr(iotest_mod, "existing_size", lambda *a: calls.append(a) or real(*a))
-    iotest_mod.worker(3, 4096, str(work_dir), [], "read", "0", True, True, 0, True)
+    iotest_mod.worker(3, 4096, str(work_dir), "read", "0", True, True, 0, True)
     assert len(calls) == 3

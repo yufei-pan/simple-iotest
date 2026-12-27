@@ -69,7 +69,7 @@ def started_run():
         temporary = tempfile.mkdtemp(prefix="iotest", dir="/tmp")
         command = [str(MODULE)] if program is None else ["-c", program]
         proc = subprocess.Popen([sys.executable, *command, "-nl", "-nr", "-z", "-bt", "1", "-pc", "2", *args],
-                                cwd=str(MODULE.parent), env=dict(os.environ, TMPDIR=temporary),
+                                cwd=str(MODULE.parent), env=dict(os.environ, TMPDIR=temporary, PYTHONUNBUFFERED="1"),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, start_new_session=True,
                                 preexec_fn=every_signal_does_what_it_does)
         proc.temporary = temporary
@@ -93,23 +93,31 @@ def started_run():
         shutil.rmtree(proc.temporary)
 
 
-# beside the workers, by how they are started: the manager, then the resource tracker, then the fork server
-OTHER_PROCESSES = {"fork": 1, "spawn": 2, "forkserver": 3}
+# beside the workers, by how they are started: Python's resource tracker, then its fork server
+OTHER_PROCESSES = {"fork": 0, "spawn": 1, "forkserver": 2}
+
+
+def both_say(proc, text):
+    # reads the run's output until both workers have printed it. Two that print at once can come out on one line
+    seen = 0
+    for line in proc.stdout:
+        seen += line.count(text)
+        if seen == 2:
+            return True
+    return False
 
 
 @pytest.fixture
 def waiting_run(started_run):
     """Starts a run whose workers all wait for --start_at, an hour ahead."""
     def _start(work, modes, *args, program=None):
-        proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "--start_at", str(time.time() + 3600), *args, *modes,
+        proc, pids = started_run("-v", "-fs", "1k", "-fc", "2", "-d", str(work), "--start_at", str(time.time() + 3600), *args, *modes,
                                  program=program)
-        # printed (and flushed) when the pass's processes start
-        assert any("for --start_at (" in line for line in proc.stdout)
-        expected = 2 + OTHER_PROCESSES[multiprocessing.get_start_method()]
-        assert wait_for(lambda: len(descendants(proc.pid)) >= expected, 60)
-        # until the workers have come to their wait
-        time.sleep(1)
+        # a worker prints this when it comes to its wait: one that is still importing prints a traceback of its own on Ctrl+C
+        assert both_say(proc, "primed, waiting for")
         pids.update(descendants(proc.pid))
+        # the workers and what Python itself starts, nothing of iotest's
+        assert len(pids) == 2 + OTHER_PROCESSES[multiprocessing.get_start_method()]
         return proc, pids
 
     return _start
@@ -134,7 +142,7 @@ def assert_stopped(proc, pids, signame):
         assert proc.returncode == 128 + getattr(signal, signame), out + err
         assert "Traceback" not in err and "ignored" not in err, err
     assert all_gone(pids)
-    # Python's own: the folder of the manager's socket
+    # Python's own: the folder of its fork server's socket
     assert os.listdir(proc.temporary) == []
     return out
 
@@ -221,7 +229,7 @@ def test_a_run_stopped_at_work_leaves_nothing(started_run, tmp_path, mode, made,
 @posix_only
 @pytest.mark.parametrize("mode", ["write", "simultaneous"])
 def test_a_stopped_tuning_run_leaves_nothing(started_run, tmp_path, mode):
-    # after its first attempt, just as the next run (another attempt, or the final one for the JSON) starts its manager
+    # after its first attempt, just as the next run (another attempt, or the final one for the JSON) starts its first
     # process: the line comes out right before that
     work = tmp_path / "w"
     proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "-cl", "-j", str(tmp_path / "o.json"), "-wtpt", "1k", mode)
@@ -264,8 +272,8 @@ iotest.climain()
 
 @posix_only
 @pytest.mark.parametrize("in_hook", [False, pytest.param(True, marks=pytest.mark.skipif(sys.version_info < (3, 7), reason="no such hooks"))])
-# the manager, then beside one process of the generation benchmark the first of the layout pass and of the timed one
-@pytest.mark.parametrize("number", [1, 3, 5])
+# the one process of the generation benchmark, the first of the layout pass and the first of the timed one
+@pytest.mark.parametrize("number", [1, 2, 3])
 def test_a_stop_that_comes_while_a_process_is_started_ends_the_run(started_run, tmp_path, number, in_hook):
     work = tmp_path / "w"
     proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "--start_at", str(time.time() + 3600), "simultaneous",
@@ -331,8 +339,7 @@ iotest.climain()
 @posix_only
 def test_a_worker_that_takes_no_notice_of_signals_ends_too(started_run, tmp_path):
     proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(tmp_path / "w"), "write", program=DEAF_WORKERS)
-    for _ in range(2):
-        assert any("deaf" in line for line in proc.stdout)
+    assert both_say(proc, "deaf")
     pids.update(descendants(proc.pid))
     send(proc, "SIGTERM")
     assert_stopped(proc, pids, "SIGTERM")
@@ -390,6 +397,74 @@ def test_no_process_outlives_a_killed_run_and_the_next_one_names_what_it_left(wa
     assert f"Found the files of another simultaneous run: {tree}. Delete them, unless that run is still going." in after.stdout
     # named, not deleted: that run could be going on another host
     assert list(work.iterdir()) == [tree]
+
+
+@posix_only
+def test_a_killed_run_leaves_no_process_after_its_pass(started_run, tmp_path):
+    # Python 3.6 and 3.7 too, where a worker cannot tell that its parent is gone. 3.73.0's manager process stayed for good there
+    proc, pids = started_run("-v", "-fs", "1k", "-fc", "2", "-d", str(tmp_path / "w"), "--start_at", str(time.time() + 6), "write")
+    assert both_say(proc, "primed, waiting for")
+    pids.update(descendants(proc.pid))
+    proc.kill()
+    assert all_gone(pids, 60)
+
+
+# the second of two workers waits with 5 MiB, of which its pipe holds 64 KiB, until it is its turn, which never comes
+A_RESULT_THAT_WAITS = """
+import multiprocessing, time, iotest
+
+def worker(file_count, file_size, directory, mode, counter, *args):
+    print("done", flush=True)
+    if counter == "0000":
+        time.sleep(3600)
+    return bytes(5 * 2**20)
+
+iotest.worker = worker
+multiprocessing.set_start_method("fork")
+iotest.climain()
+"""
+
+
+@posix_only
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGINT", pytest.param("SIGKILL", marks=pytest.mark.skipif(
+    sys.version_info < (3, 8), reason="multiprocessing.parent_process() came with Python 3.8"))])
+def test_a_run_that_ends_while_a_result_waits_leaves_no_process(started_run, tmp_path, signame):
+    proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(tmp_path / "w"), "write", program=A_RESULT_THAT_WAITS)
+    assert both_say(proc, "done")
+    # the second is at its hand-over by then
+    time.sleep(0.5)
+    pids.update(descendants(proc.pid))
+    send(proc, signame)
+    if signame == "SIGKILL":
+        assert all_gone(pids)
+    else:
+        assert_stopped(proc, pids, signame)
+
+
+# a machine that has no thread left (ulimit -u, a container's limit on processes)
+NO_THREAD_LEFT = """
+import multiprocessing, threading, iotest
+
+def refused(self):
+    raise RuntimeError("can't start new thread")
+
+threading.Thread.start = refused
+multiprocessing.set_start_method("fork")
+iotest.climain()
+"""
+
+
+@posix_only
+def test_a_run_needs_no_thread(started_run, tmp_path):
+    # 3.73.0's manager process answered each worker in a thread of its own: without one the run hung
+    work = tmp_path / "w"
+    proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "write", "simultaneous", program=NO_THREAD_LEFT)
+    # as soon as they are there, so that none is left when this fails
+    assert wait_for(lambda: descendants(proc.pid), 60)
+    pids.update(descendants(proc.pid))
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, out + err
+    assert len(list(work.rglob("temp_*.bin"))) == 4
 
 
 def test_cleanup_happens_when_a_run_fails(run_main, iotest_mod, work_dir, monkeypatch):
@@ -518,7 +593,7 @@ def test_a_tuned_runs_clean_up_covers_its_meta_passes(iotest_mod, work_dir, rec_
     real = iotest_mod.run_processes
 
     def stopped(processes):
-        creates = processes[0]._args[4:5] == ("meta_create",)
+        creates = processes[0]._args[3:4] == ("meta_create",)
         real(processes)
         if creates:
             raise KeyboardInterrupt
