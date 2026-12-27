@@ -436,13 +436,12 @@ def test_a_chunked_read_lays_missing_files_out_whole_and_unique(run_main, iotest
 
 
 @pytest.mark.parametrize("block_size,expected_pc", [(1024, 4), (None, 1), (8 * MiB, 1), (16 * MiB, 1)])
-def test_memory_estimate_uses_the_buffer_size(run_main, iotest_mod, monkeypatch, block_size, expected_pc):
-    # with a 1 MiB pool and 6 MiB available: 4 workers x (1 MiB + 1 KiB chunk pool) x 1.2 = 4.8 MiB fit; one whole
+def test_memory_estimate_uses_the_buffer_size(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, block_size, expected_pc):
+    # with a 1 MiB pool and 9 MiB available: 4 workers x (1 MiB + 1 KiB chunk pool) x 1.2 = 4.8 MiB fit; one whole
     # 8 MiB file per worker (9.6 MiB) does not, so without a smaller block the count drops to the minimum of 1. The
     # estimate is made here; workers write their files whatever pool they get
     shrink_pool(iotest_mod, monkeypatch)
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (6 * MiB, 0))
+    memory_left(9 * MiB)
     result = run_main(["write"], process_count=4, file_size=8 * MiB, block_size=block_size)
     assert result["process_count"] == expected_pc
 
@@ -454,7 +453,7 @@ def test_the_memory_estimate_counts_the_shipped_pool_per_writer(run_main, iotest
     class Stop(Exception):
         pass
 
-    def spy(modes, buffer_size, file_count, timeline=False, read_size=None):
+    def spy(modes, buffer_size, file_count, timeline=False, read_size=None, margin=None):
         seen.append((buffer_size, read_size))
         raise Stop
 
@@ -465,7 +464,7 @@ def test_the_memory_estimate_counts_the_shipped_pool_per_writer(run_main, iotest
     assert seen == [(pool, block_size or file_size)]
 
 
-def test_memory_estimate_counts_the_chunk_pool_and_the_block_sized_read_buffer(iotest_mod):
+def test_memory_estimate_counts_the_chunk_pool_and_the_block_sized_read_buffer(iotest_mod, bare_workers):
     pool = iotest_mod.content_size(64 * MiB, 4 * KiB)
     per_process = functools.partial(iotest_mod.memory_per_process, file_count=0, read_size=4 * KiB)
     assert per_process(["write"], pool) == pytest.approx(pool * 1.2)

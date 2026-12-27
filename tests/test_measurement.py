@@ -292,7 +292,7 @@ def test_process_start_delay(iotest_mod):
 
 
 @pytest.mark.parametrize(
-    "modes,write_count,workers",
+    "modes,writers,workers",
     [
         (["read"], None, 6),
         (["random"], None, 6),
@@ -305,8 +305,8 @@ def test_process_start_delay(iotest_mod):
         (["index", "meta"], None, 0),
     ],
 )
-def test_read_buffer_workers(iotest_mod, modes, write_count, workers):
-    assert iotest_mod.read_buffer_workers(modes, 6, write_count) == workers
+def test_read_buffer_workers(iotest_mod, modes, writers, workers):
+    assert iotest_mod.read_buffer_workers(modes, 6, iotest_mod.simultaneous_split(6, writers)[1]) == workers
 
 
 def test_alloc_speed_sample_is_at_most_64_mib(iotest_mod):

@@ -242,25 +242,62 @@ def test_free_space_is_checked_per_pool(run_main, tmp_path, iotest_mod, monkeypa
     assert len(result["outResults"]["write"]) == 2
 
 
-def test_disk_check_comes_before_the_memory_pause(run_main, iotest_mod, monkeypatch):
+def test_disk_check_comes_before_the_memory_pause(run_main, iotest_mod, monkeypatch, memory_left):
     # little RAM but plenty of swap: no process cut, but the 90% warning pauses
-    sleeps = []
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: sleeps.append(s))
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (1000, 10**9))
+    sleeps = memory_left(1000, 10**9)
     fake_free(iotest_mod, monkeypatch, 0)
     with pytest.raises(SystemExit):
         run_main(["write"])
     assert iotest_mod.MEMORY_WARNING_PAUSE not in sleeps
 
 
-def test_simultaneous_attempts_rely_on_the_tuners_upfront_check(iotest_mod, work_dir, rec_tl, monkeypatch):
-    # attempts overwrite the writer files of earlier attempts, which still hold their space;
+@pytest.mark.parametrize("modes", [["write", "comprehensive"], ["simultaneous", "write"]])
+def test_a_tunings_runs_rely_on_its_upfront_check(iotest_mod, work_dir, rec_tl, monkeypatch, modes):
+    # attempts overwrite the files of earlier attempts, which still hold their space;
     # counting them again as new could stop tuning half way with a false "not enough space"
-    iotest_mod.run_layout(1, 1024, [str(work_dir)], "r", [0], True, True, rec_tl)
-    fake_free(iotest_mod, monkeypatch, 0)
-    result = iotest_mod.main(1024, 1, 2, str(work_dir), ["simultaneous"], True, True, tl=rec_tl,
-        no_report=True, benchmarkTime=1, simultaneous_run_id="r", simultaneous_skip_layout=True)
-    assert len(result["outResults"]["write"]) == 1
+    real = iotest_mod.check_free_space
+
+    def then_the_disk_is_full(*args):
+        enough = real(*args)
+        fake_free(iotest_mod, monkeypatch, 0)
+        return enough
+
+    monkeypatch.setattr(iotest_mod, "check_free_space", then_the_disk_is_full)
+    options = iotest_mod.RunOptions(file_size=1024, file_count=1, process_count=4, directories=str(work_dir), modes=modes,
+        zeros=True, no_report=False, benchmark_time=1)
+    iotest_mod.tune_for_targets(options, rec_tl, 1, None)
+    # several attempts, then the final run with every pass
+    assert sum(m.startswith("tpt attempt") for m in rec_tl.printed) >= 2
+    assert any("Report for write_2 mode:" in m for m in rec_tl.printed)
+
+
+@pytest.mark.parametrize("modes,process_count,needs", [
+    # 4 writers of a file each, and one file of each comprehensive worker
+    (["write", "comprehensive"], 4, 8),
+    # all but one can come to write, and all but one to read
+    (["simultaneous"], 4, 6),
+    (["simultaneous", "write", "comprehensive"], 4, 14)])
+def test_a_tuning_asks_for_all_the_room_its_runs_take(iotest_mod, work_dir, rec_tl, monkeypatch, modes, process_count, needs):
+    # the laid out files stay beside those of the final run's other passes
+    asked = []
+    monkeypatch.setattr(iotest_mod, "check_free_space", lambda needed, *args: asked.append(needed) or False)
+    options = iotest_mod.RunOptions(file_size=1024, file_count=1, process_count=process_count, directories=str(work_dir), modes=modes,
+        zeros=True, no_report=False, benchmark_time=1)
+    with pytest.raises(SystemExit):
+        iotest_mod.tune_for_targets(options, rec_tl, 1, None)
+    assert asked == [{str(work_dir): needs * 1024}]
+
+
+@pytest.mark.parametrize("modes,larger", [(["simultaneous", "write"], 3 + 1), (["write"], 1)])
+def test_larger_files_of_an_earlier_run_make_no_room(run_main, iotest_mod, work_dir, monkeypatch, modes, larger):
+    # worker 0000's file of 10 KiB goes when it is written again at 1 KiB: 0001 may come first, and a simultaneous pass does
+    (work_dir / "0000").mkdir()
+    (work_dir / "0000" / "temp_1.bin").write_bytes(b"x" * 10240)
+    asked = []
+    monkeypatch.setattr(iotest_mod, "check_free_space", lambda needed, *args: asked.append(needed) or False)
+    with pytest.raises(SystemExit):
+        run_main(modes, process_count=2)
+    assert asked == [{str(work_dir): larger * 1024}]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="parses Linux /proc/self/mountinfo with POSIX paths")
@@ -324,7 +361,7 @@ def test_tuning_warns_about_snapshots_once_before_it_starts(run_main, iotest_mod
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="parses Linux /proc/self/mountinfo with POSIX paths")
-def test_snapshot_warning_counts_directories_that_share_a_pool(run_main, tmp_path, iotest_mod, monkeypatch, rec_tl):
+def test_snapshot_warning_counts_directories_that_share_a_pool(run_main, tmp_path, iotest_mod, monkeypatch, memory_left, rec_tl):
     # each subvolume alone fits with its rewrite headroom (1024 B <= 0.95 x 1500 B),
     # but together they need 2048 B of the same 1500 B
     d1, d2 = tmp_path / "d1", tmp_path / "d2"
@@ -332,7 +369,7 @@ def test_snapshot_warning_counts_directories_that_share_a_pool(run_main, tmp_pat
     d2.mkdir()
     run_main(["write"], process_count=2, directory=[str(d1), str(d2)])
     lines = [ROOT, mountinfo_line(str(d1), "btrfs", "/dev/sdb"), mountinfo_line(str(d2), "btrfs", "/dev/sdb")]
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (-1, -1))
+    memory_left(10**12)
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
     fake_free(iotest_mod, monkeypatch, 1500)
     run_main(["write"], process_count=2, directory=[str(d1), str(d2)], tl=rec_tl)

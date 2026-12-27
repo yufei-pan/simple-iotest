@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import array
+import collections
 import csv
 import datetime
 import errno
@@ -218,7 +219,10 @@ def format_bytes(size, use_1024_bytes=True):
 		n += 1
 	return f"{size:.2f} {labels[n]}"
 
-GEN_CHUNK = 16 * 2**20
+# how much of a buffer is generated at a time. Python's own generator holds three chunks beside the buffer, numpy's one:
+# with 16 MiB (until 3.73.0) that was 49 and 18 MiB a worker, and slower (0.36 against 0.55 GiB/s, 0.9 to 1.5 against 1.4
+# to 1.8 with numpy; Python 3.14 and 3.12, 2026-12-27). Below 1 MiB there is nothing more to gain
+GEN_CHUNK = 2**20
 
 def almost_urandom(n):
 	# fill one buffer chunk by chunk: generating it in one go briefly holds a
@@ -1036,66 +1040,49 @@ FREE_SPACE_MARGIN = 0.95
 
 COPY_ON_WRITE_FILESYSTEMS = ('btrfs', 'zfs')
 
-def space_needed(modes, file_size, file_count, process_count, directories,
-		simultaneous_write_count=None, layout_worker_count=None, skip_layout=False, mountinfo_lines=None, scan=None):
-	# peak bytes each directory receives during the run; scan is scan_worker_files() of at least process_count
-	# workers, made here when not given
-	if mountinfo_lines is None:
-		mountinfo_lines = read_mountinfo()
+def is_on(directory, fstypes, mountinfo_lines):
+	mount = find_mount(os.path.realpath(directory), mountinfo_lines)
+	return mount is not None and mount.fstype in fstypes
+
+def space_needed(modes, file_size, file_count, process_count, directories, writers, readers, mountinfo_lines, scan):
+	# the most bytes that each directory receives during the run. scan: scan_worker_files() of at least process_count
+	# workers, for the modes that keep their files; writers and readers: a simultaneous pass's workers by their roles.
 	# needed assumes a rewrite frees the old file first; cow_extra is what copy-on-write
 	# filesystems need on top when a snapshot keeps the old blocks allocated
-	needed = {d: 0 for d in directories}
-	cow_extra = {d: 0 for d in directories}
-	rewrites = 'write' in modes or 'random' in modes
-	if rewrites or 'read' in modes:
-		# these files stay; before a read pass only the missing and wrong-size ones are written
-		cow = {d: (find_mount(os.path.realpath(d), mountinfo_lines) or ('',))[0] in COPY_ON_WRITE_FILESYSTEMS
-			for d in directories}
-		if scan is None:
-			scan = scan_worker_files(directories, process_count, file_count, file_size)
-		for counter in range(process_count):
-			directory = directories[counter % len(directories)]
-			existing, wrong = scan[counter]
-			if rewrites:
-				needed[directory] += file_size * file_count - existing
-				if cow[directory]:
-					cow_extra[directory] += existing
-			else:
-				needed[directory] += file_size * wrong
-	# comprehensive deletes each file after reading it and simultaneous removes its
-	# tree when done, so only the larger of the two is ever on disk at once
-	transient = {d: 0 for d in directories}
-	if 'comprehensive' in modes:
-		for counter in range(process_count):
-			transient[directories[counter % len(directories)]] += file_size
-	# skip_layout means the tuner already laid out the read files after checking space for
-	# them plus its largest writer count; attempts overwrite the same writer files
-	if 'simultaneous' in modes and not skip_layout:
-		simul = {d: 0 for d in directories}
-		write_count = simultaneous_write_count if simultaneous_write_count is not None else process_count // 2
-		layout_count = layout_worker_count if layout_worker_count is not None else process_count
-		for count in (write_count, layout_count):
-			for counter in range(count):
-				simul[directories[counter % len(directories)]] += file_size * file_count
-		for d in directories:
-			transient[d] = max(transient[d], simul[d])
-	return {d: needed[d] + transient[d] for d in directories}, cow_extra
+	needed = dict.fromkeys(directories, 0)
+	cow_extra = dict.fromkeys(directories, 0)
+	cow = {d for d in directories if is_on(d, COPY_ON_WRITE_FILESYSTEMS, mountinfo_lines)}
+	for counter in range(process_count):
+		directory = directories[counter % len(directories)]
+		if 'write' in modes or 'random' in modes:
+			existing = scan[counter][0]
+			# larger files of an earlier run make no room for the other workers, which may come first
+			needed[directory] += max(file_size * file_count - existing, 0)
+			if directory in cow:
+				cow_extra[directory] += existing
+		elif 'read' in modes:
+			# only the missing and wrong-size files are written
+			needed[directory] += file_size * scan[counter][1]
+		if 'comprehensive' in modes:
+			# it deletes each file after reading it
+			needed[directory] += file_size
+		if 'simultaneous' in modes:
+			# the files to read are laid out first, then the writers' come beside them
+			needed[directory] += file_size * file_count * ((counter < writers) + (counter < readers))
+	return needed, cow_extra
 
 def space_pool(directory, mountinfo_lines):
 	# directories drawing on the same free space; btrfs subvolumes and ZFS datasets
 	# each get their own st_dev but share their filesystem's or pool's free space
 	mount = find_mount(os.path.realpath(directory), mountinfo_lines)
 	if mount:
-		fstype, source = mount
-		if fstype == 'btrfs':
-			return ('btrfs', source)
-		if fstype == 'zfs':
-			return ('zfs', source.split('/')[0])
+		if mount.fstype == 'btrfs':
+			return ('btrfs', mount.source)
+		if mount.fstype == 'zfs':
+			return ('zfs', mount.source.split('/')[0])
 	return ('dev', os.stat(directory).st_dev)
 
-def check_free_space(needed_by_dir, tl, mountinfo_lines=None, cow_extra=None):
-	if mountinfo_lines is None:
-		mountinfo_lines = read_mountinfo()
+def check_free_space(needed_by_dir, tl, mountinfo_lines, cow_extra):
 	spare = f"keeping {100 - FREE_SPACE_MARGIN * 100:.0f}% spare"
 	enough = True
 	pools = {}
@@ -1106,7 +1093,7 @@ def check_free_space(needed_by_dir, tl, mountinfo_lines=None, cow_extra=None):
 			tl.teeerror(f"Not enough free space for {directory}: this run needs {format_bytes(needed)}B, "
 				f"{format_bytes(free)}B free ({spare}).")
 			enough = False
-		elif cow_extra and needed + cow_extra.get(directory, 0) > free * FREE_SPACE_MARGIN:
+		elif needed + cow_extra[directory] > free * FREE_SPACE_MARGIN:
 			tl.teelog(f"Warning: {directory} is copy-on-write; rewriting the existing test files frees their "
 				f"old blocks only if no snapshot holds them. If one does, this run needs up to "
 				f"{format_bytes(needed + cow_extra[directory])}B ({format_bytes(free)}B free).", level='warning')
@@ -1114,7 +1101,7 @@ def check_free_space(needed_by_dir, tl, mountinfo_lines=None, cow_extra=None):
 		pool[0] += needed
 		pool[1] = max(pool[1], free)
 		pool[2].append(directory)
-		pool[3] += cow_extra.get(directory, 0) if cow_extra else 0
+		pool[3] += cow_extra[directory]
 	# ...and together, when several directories draw on one pool
 	for needed, free, dirs, extra in pools.values():
 		if len(dirs) < 2:
@@ -1131,17 +1118,12 @@ def check_free_space(needed_by_dir, tl, mountinfo_lines=None, cow_extra=None):
 		tl.teeerror("Nothing was written. Reduce -fs, -fc or -pc (or use -ts) and try again.")
 	return enough
 
-# the largest process count run_iotest() ran plain workers at in this process. Every run's workers are the
-# first that many, so -cl after tuning and the leftover hint cover the files this run used, and not those
-# of other runs' workers beyond them
+# the most plain workers that the last run, or a tuning's runs, had (check_run()). Every run's workers are the first that
+# many, so the leftover hint covers the files this run used, and not those of other runs' workers beyond them
 largest_worker_run = 0
 
 # the modes whose passes use the plain workers' temp files (index makes its folders next to them)
 WORKER_FILE_MODES = ('write', 'read', 'random', 'comprehensive', 'index')
-
-def note_worker_run(process_count):
-	global largest_worker_run
-	largest_worker_run = max(largest_worker_run, process_count)
 
 def run_file_names(folder, file_count):
 	# what a plain worker's folder has of a run of file_count files: temp_<i>.bin, and the one that a stopped
@@ -1436,14 +1418,11 @@ def measure_alloc_speed(buffer_size):
 	del buf
 	return sample / elapsed if elapsed > 0 else None
 
-def read_buffer_workers(modes, process_count, simultaneous_write_count=None):
+def read_buffer_workers(modes, process_count, simultaneous_readers):
 	# how many workers of one pass allocate a read buffer before its start barrier, the most of any pass
 	if any(mode in ('read', 'random', 'comprehensive') for mode in modes):
 		return process_count
-	if 'simultaneous' in modes:
-		writers = process_count // 2 if simultaneous_write_count is None else simultaneous_write_count
-		return max(process_count - writers, 0)
-	return 0
+	return simultaneous_readers if 'simultaneous' in modes else 0
 
 def read_buffer_alloc_time(buffer_size, workers, alloc_speed):
 	# seconds until the last of the workers has its read buffer, from the rate one alone allocates at
@@ -1565,32 +1544,110 @@ RESULT_BYTES_PER_OP = {'write': 110, 'read': 110, 'index': 110, 'simultaneous': 
 TIMELINE_BYTES_PER_OP = {'write': 110, 'read': 110, 'index': 110, 'simultaneous': 100, 'comprehensive': 110,
 	'random': 110, 'meta': 70}
 
-def memory_per_process(modes, buffer_size, file_count, timeline=False, read_size=None):
-	# a worker's data buffers (file content of buffer_size, read buffers of read_size, by default the same), plus
-	# what the parent and the manager keep for every op it performs over the run
+def worker_memory():
+	# what a worker takes beside its test data. Forked, it shares most of its memory with this process; started any other
+	# way (macOS, Windows, Python 3.14) it is a Python of its own. What a container's memory grew by, a worker, with 36 and
+	# 100 of them (Python 3.12 with numpy, and 3.14; 2026-12-27): 3.1 to 3.4 MiB, or 14 to 20.5 MiB; and it takes up to 3.5
+	# MiB to generate its data (GEN_CHUNK)
+	return (8 if multiprocessing.get_start_method() == 'fork' else 24) * 2**20
+
+# the data buffers are counted a fifth larger than they are, so that a run which just fits leaves the others some memory
+MEMORY_MARGIN = 1.2
+
+def memory_per_process(modes, buffer_size, file_count, timeline=False, read_size=None, margin=MEMORY_MARGIN):
+	# a worker by itself and its data buffers (file content of buffer_size, read buffers of read_size, by default the same),
+	# plus what the parent and the manager keep for every op it performs over the run
 	op_bytes = sum(OPS_PER_FILE.get(mode, 0) * (RESULT_BYTES_PER_OP.get(mode, 0)
 		+ (TIMELINE_BYTES_PER_OP.get(mode, 0) if timeline else 0)) for mode in modes)
 	read_size = buffer_size if read_size is None else read_size
-	return buffer_memory(modes, buffer_size, read_size) * 1.2 + file_count * op_bytes
+	return worker_memory() + buffer_memory(modes, buffer_size, read_size) * margin + file_count * op_bytes
 
 # seconds the run waits after warning that it may push the system into swap, to read the warning and press Ctrl+C:
 # what the warning has said since it came in (2025-02), and the README too (the sleep was 16 s until 3.72.0)
 MEMORY_WARNING_PAUSE = 15
 
+def mac_free_memory(vm_stat):
+	# from what macOS's vm_stat prints: the free pages, those that hold files and those that their programs let go of, which
+	# is what its Activity Monitor does not count as used
+	page_size = int(re.search(r'page size of (\d+) bytes', vm_stat).group(1))
+	return page_size * sum(map(int, re.findall(r'^(?:Pages free|Pages purgeable|File-backed pages):\s+(\d+)', vm_stat, re.MULTILINE)))
+
 def read_meminfo():
-	# (MemAvailable, SwapFree) in bytes, -1 when unknown
-	phyFreeMemory = -1
-	swapMemory = -1
-	if os.path.exists('/proc/meminfo'):
+	# (memory, swap) in bytes that this host has left; (math.inf, 0) where it does not say (Windows)
+	try:
+		if sys.platform == 'darwin':
+			# no swap: macOS makes its swap files as it needs them, until the disk is full. Counting on that brought a Mac down
+			vm_stat = subprocess.run(['vm_stat'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=5)
+			return mac_free_memory(vm_stat.stdout), 0
 		with open('/proc/meminfo') as f:
+			sizes = {name: int(size.split()[0]) * 1024 for name, _, size in (line.partition(':') for line in f)}
+		return sizes['MemAvailable'], sizes['SwapFree']
+	except (OSError, subprocess.SubprocessError, AttributeError, KeyError):
+		return math.inf, 0
+
+def memory_cgroups(mountinfo_lines):
+	# the folders of the control groups whose limits hold for this process, its own and those above it: a container's, a
+	# batch job's. With cgroup v2, or v1's memory controller (CentOS 7)
+	paths = {}
+	try:
+		with open('/proc/self/cgroup') as f:
 			for line in f:
-				if 'MemAvailable' in line:
-					phyFreeMemory = int(line.split()[1]) * 1024
-				if 'SwapFree' in line:
-					swapMemory = int(line.split()[1]) * 1024
-	return phyFreeMemory, swapMemory
+				_, controllers, path = line.rstrip('\n').split(':', 2)
+				if not controllers or 'memory' in controllers.split(','):
+					paths['cgroup' if controllers else 'cgroup2'] = path
+	except OSError:
+		return
+	for mount in parse_mounts(mountinfo_lines):
+		if mount.fstype not in paths or (mount.fstype == 'cgroup' and 'memory' not in mount.options):
+			continue
+		# a container can see its own group as the top one
+		below = os.path.relpath(paths[mount.fstype], mount.root)
+		folder = mount.point if below.startswith('..') else os.path.normpath(os.path.join(mount.point, below))
+		while True:
+			yield folder
+			if folder == mount.point:
+				break
+			folder = os.path.dirname(folder)
+
+def cgroup_left(folder, limit, used, cache=0):
+	# what a control group leaves of one of its limits; math.inf without that limit: no such file (the other version's, or
+	# no swap accounting), or "max" in it
+	numbers = []
+	for name in (limit, used):
+		try:
+			with open(os.path.join(folder, name)) as f:
+				numbers.append(int(f.read()))
+		except (OSError, ValueError):
+			return math.inf
+	return max(numbers[0] - numbers[1] + cache, 0)
+
+def available_memory(mountinfo_lines):
+	# (memory, swap, limited) for this run: the bytes that the host has left, or those that a control group leaves of its
+	# limit where they are fewer, and whether they are
+	memory, swap = read_meminfo()
+	limited = False
+	for folder in memory_cgroups(mountinfo_lines):
+		try:
+			with open(os.path.join(folder, 'memory.stat')) as f:
+				stats = dict(line.split() for line in f)
+		except OSError:
+			continue
+		left = functools.partial(cgroup_left, folder)
+		# the group's file cache is as good as free: the kernel drops it first. v1 has the groups below it in total_ alone
+		cache = sum(int(stats.get('total_' + name, stats.get(name, 0))) for name in ('inactive_file', 'active_file'))
+		# v2 (above memory.high it slows a process down until it stands still), then v1
+		group = min(left('memory.max', 'memory.current', cache), left('memory.high', 'memory.current', cache),
+			left('memory.limit_in_bytes', 'memory.usage_in_bytes', cache))
+		if group < memory:
+			memory, limited = group, True
+		# v2 limits the swap by itself, v1 memory and swap together
+		swap = min(swap, left('memory.swap.max', 'memory.swap.current'),
+			max(left('memory.memsw.limit_in_bytes', 'memory.memsw.usage_in_bytes', cache) - memory, 0))
+	return memory, swap, limited
 
 NETWORK_FILESYSTEMS = ('nfs', 'nfs4', 'cifs', 'smb3')
+# their files are in memory (rootfs: a node without a disk)
+MEMORY_FILESYSTEMS = ('tmpfs', 'ramfs', 'rootfs')
 
 def read_mountinfo():
 	try:
@@ -1603,10 +1660,9 @@ def unescape_mount_path(path):
 	# mountinfo writes space, tab, newline and backslash as octal escapes (\040 ...)
 	return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), path)
 
-def find_mount(path, mountinfo_lines):
-	# (fstype, source) of the deepest mount point that contains path
-	best = None
-	best_len = -1
+Mount = collections.namedtuple('Mount', 'point root fstype source options')
+
+def parse_mounts(mountinfo_lines):
 	for line in mountinfo_lines:
 		fields = line.split()
 		if '-' not in fields:
@@ -1614,12 +1670,18 @@ def find_mount(path, mountinfo_lines):
 		sep = fields.index('-')
 		if sep < 5 or len(fields) < sep + 3:
 			continue
-		mount_point = unescape_mount_path(fields[4])
-		inside = path == mount_point or path.startswith(mount_point.rstrip('/') + '/')
+		# the last field has the filesystem's own options
+		yield Mount(unescape_mount_path(fields[4]), unescape_mount_path(fields[3]), fields[sep + 1],
+			unescape_mount_path(fields[sep + 2]), fields[-1].split(','))
+
+def find_mount(path, mountinfo_lines):
+	# the deepest mount whose mount point contains path
+	best = None
+	for mount in parse_mounts(mountinfo_lines):
+		inside = path == mount.point or path.startswith(mount.point.rstrip('/') + '/')
 		# >= so a later line for the same mount point (mounted on top) wins
-		if inside and len(mount_point) >= best_len:
-			best = (fields[sep + 1], unescape_mount_path(fields[sep + 2]))
-			best_len = len(mount_point)
+		if inside and (best is None or len(mount.point) >= len(best.point)):
+			best = mount
 	return best
 
 def zfs_dedup_property(dataset):
@@ -1636,7 +1698,7 @@ def dedup_warning(directory, mountinfo_lines):
 	mount = find_mount(os.path.realpath(directory), mountinfo_lines)
 	if not mount:
 		return None
-	fstype, source = mount
+	fstype, source = mount.fstype, mount.source
 	if fstype in NETWORK_FILESYSTEMS:
 		reason = f"is on {fstype} ({source}), which may deduplicate on the server"
 	elif fstype == 'zfs':
@@ -1654,7 +1716,7 @@ def cache_warning(directory, mountinfo_lines):
 	mount = find_mount(os.path.realpath(directory), mountinfo_lines)
 	if not mount:
 		return None
-	fstype, source = mount
+	fstype, source = mount.fstype, mount.source
 	if fstype in NETWORK_FILESYSTEMS:
 		reason = f"is on {fstype} ({source}), whose server can answer reads from its memory"
 	elif fstype == 'zfs':
@@ -1860,8 +1922,9 @@ def first_pass_start(start_at, process_start_delay, tl, start_notes, start_late)
 	return now + process_start_delay
 
 def main(file_size, file_count, process_count, directory,modes,quiet,zeros,tl=None,stealth=False,message_end_point_address=None,no_report=False,threshold_to_report_anomaly = 0,benchmarkTime = 5,tuning_attempt=False,simultaneous_write_count=None,simultaneous_run_id=None,simultaneous_skip_layout=False,simultaneous_skip_cleanup=False,simultaneous_layout_workers=None,simultaneous_layout_process_count=None,unique=False,cleanup=False,json_path=None,start_at=None,block_size=None,verify=False,timeline=False):
-	# the original entry point, kept for callers that pass options one by one. simultaneous_layout_process_count
-	# is accepted and ignored: worker names no longer depend on the process count
+	# the original entry point, kept for callers that pass options one by one. simultaneous_layout_workers and
+	# simultaneous_layout_process_count are accepted and ignored: the layout is for the workers that read it, and worker
+	# names no longer depend on the process count
 	options = RunOptions(file_size=file_size, file_count=file_count, process_count=process_count,
 		modes=modes, directories=directory, quiet=quiet, zeros=zeros, stealth=stealth,
 		message_end_point_address=message_end_point_address, no_report=no_report,
@@ -1870,8 +1933,7 @@ def main(file_size, file_count, process_count, directory,modes,quiet,zeros,tl=No
 		verify=verify, timeline=timeline)
 	return run_iotest(options, tl=tl, tuning_attempt=tuning_attempt,
 		simultaneous_write_count=simultaneous_write_count, simultaneous_run_id=simultaneous_run_id,
-		simultaneous_skip_layout=simultaneous_skip_layout, simultaneous_skip_cleanup=simultaneous_skip_cleanup,
-		simultaneous_layout_workers=simultaneous_layout_workers)
+		simultaneous_skip_layout=simultaneous_skip_layout, simultaneous_skip_cleanup=simultaneous_skip_cleanup)
 
 def cleanup_run(options, process_count):
 	# only after passes that use the temp files: a meta run has nothing but its own directories
@@ -1880,34 +1942,134 @@ def cleanup_run(options, process_count):
 	if 'meta' in options.modes:
 		cleanup_meta_dirs(options.directories, process_count)
 
-def run_iotest(options, tl=None, **settings):
-	# one run (run_passes() names the settings). With -cl its test files are deleted however it ends: done, failed or
-	# stopped, but not when a check refused it, before anything was written
-	process_counts = []
-	try:
-		return run_passes(options, tl, process_counts, **settings)
-	finally:
-		if options.cleanup and process_counts:
-			to_the_end(cleanup_run, options, process_counts[0])
+def simultaneous_split(process_count, write_count=None):
+	# (writers, readers) of a simultaneous pass: half and half, or write_count writers, but at least one of each
+	writers = process_count // 2 if write_count is None else max(min(write_count, process_count - 1), 1)
+	return writers, process_count - writers
 
-def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_write_count=None,
-		simultaneous_run_id=None, simultaneous_skip_layout=False, simultaneous_skip_cleanup=False,
-		simultaneous_layout_workers=None):
-	# process_counts gets the process count the run uses, once the checks have passed, before anything is written
+def scan_run_files(options):
+	# scan_worker_files() for the modes that keep their files
+	if not any(mode in ('write', 'random', 'read') for mode in options.modes):
+		return []
+	return scan_worker_files(options.directories, options.process_count, options.file_count, int(options.file_size))
+
+def verifies_first(options):
+	# --verify asks whether the files an earlier run wrote are still there and whole: until a pass of this run has written
+	# them, a read reports one that is not, and nothing is written in its place (nor is room or memory for it needed)
+	return options.verify and next((mode for mode in options.modes if mode in ('write', 'read', 'random', 'comprehensive')), None) == 'read'
+
+def check_run(options, tl, scan, write_count=None, tuning=False):
+	# everything that is looked at before anything is written, once for a run or for a tuning with all its runs, whose
+	# process counts only go down from here: what can make the figures too good, and whether the memory and the disks have
+	# what it takes. Returns the process count that there is memory for, and what to say in the reports: (in each, in those
+	# of reads). Exits when the run cannot fit. scan: scan_run_files(options)
+	global largest_worker_run
+	modes, directories, process_count = options.modes, options.directories, options.process_count
+	file_size, file_count = int(options.file_size), options.file_count
+	for directory in directories:
+		os.makedirs(directory, exist_ok=True)
+	mountinfo = read_mountinfo()
+	notes = [], []
+	# index and benchmark write no file data, so dedup cannot skew them
+	if not options.unique and any(mode not in ('index', 'benchmark', 'meta') for mode in modes):
+		notes[0].extend(filter(None, (dedup_warning(d, mountinfo) for d in directories)))
+	if any(mode in ('read', 'random', 'comprehensive', 'simultaneous') for mode in modes):
+		notes[1].extend(filter(None, (cache_warning(d, mountinfo) for d in directories)))
+	for note in itertools.chain(*notes):
+		tl.teelog(note, level='warning')
+
+	if verifies_first(options):
+		scan = [(existing, 0) for existing, _ in scan]
+	block_size = effective_block_size(options.block_size, file_size)
+	worker_needs = functools.partial(memory_per_process, buffer_size=content_size(file_size, block_size), file_count=file_count,
+		timeline=options.timeline, read_size=block_size or file_size)
+	in_memory = [d for d in dict.fromkeys(directories) if is_on(d, MEMORY_FILESYSTEMS, mountinfo)]
+
+	def space(count):
+		# while a tuning looks for the split, all but one can be of either role
+		writers, readers = (count - 1, count - 1) if tuning else (simultaneous_split(count, write_count)[0], count)
+		return space_needed(modes, file_size, file_count, count, directories, writers, readers, mountinfo, scan)
+
+	def memory_needed(count, margin=MEMORY_MARGIN):
+		# by the pass that takes the most (a layout pass has only the workers whose files are not there), and by the test
+		# files where they are in memory themselves
+		laying_out = sum(1 for _, wrong in scan[:count] if wrong)
+		workers = max(count * worker_needs(modes, margin=margin), laying_out * worker_needs([*modes, 'layout'], margin=margin))
+		needed = space(count)[0] if in_memory else {}
+		return workers + sum(needed[d] for d in in_memory)
+
+	memory, swap, limited = available_memory(mountinfo)
+	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
+	if memory_needed(process_count) > memory + swap:
+		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
+		tl.teeerror(f"Physical available memory: {format_bytes(memory)}B{of_what}")
+		tl.teeerror(f"Swap available memory: {format_bytes(swap)}B")
+		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
+		# simultaneous mode keeps a writer and a reader
+		fewest = 2 if 'simultaneous' in modes else 1
+		if memory_needed(fewest, margin=1) > memory + swap:
+			tl.teeerror(f"Not even {fewest} process{'es' if fewest > 1 else ''} would fit. Nothing was written. "
+				"Reduce -fs or -fc, or give -bs (such as -bs 1m), with which a process holds far less than a file.")
+			sys.exit(1)
+		# as many as fit: a smaller count runs the same first workers, on the same files
+		fitting_count = next((count for count in range(process_count, fewest, -1) if memory_needed(count) <= memory + swap), fewest)
+		# the fewest a mode can run with may be the count it already has
+		if fitting_count < process_count:
+			process_count = fitting_count
+			tl.teeerror(f"Reducing the number of processes to {process_count}")
+	# the disk check needs the final process_count, but runs before the memory pause
+	needed, cow_extra = space(process_count)
+	if not check_free_space(needed, tl, mountinfo, cow_extra):
+		sys.exit(1)
+	if memory_needed(process_count) > memory * 0.9:
+		tl.teeerror("Estimated total memory usage is more than 90% of the total non swap available memory.")
+		tl.teeerror("You may want to reduce the file size or the number of processes.")
+		tl.teeerror(f"Available memory: {format_bytes(memory)}B{of_what}")
+		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
+		tl.teelog("If continuing, iotest will likely put very heavy pressure on swap memory and may lead to system crash.",level='critical')
+		tl.teelog(f"Exit now (press Ctrl+C) or iotest will continue anyway in {MEMORY_WARNING_PAUSE} seconds...",level='critical')
+		time.sleep(MEMORY_WARNING_PAUSE)
+		tl.teelog("Warning! Continuing anyway... ",level='warning')
+	# not before the pause: a run that is stopped there has written nothing, and the files are an earlier run's
+	largest_worker_run = process_count if any(mode in WORKER_FILE_MODES for mode in modes) else 0
+	return process_count, notes
+
+def run_iotest(options, tl=None, tuning_attempt=False, notes=None, simultaneous_write_count=None, **settings):
+	# one run (run_passes() names the settings). notes: check_run()'s, when a tuning has asked it for all its runs. With
+	# -cl the run's test files are deleted however it ends: done, failed or stopped, but not when a check refused it, before
+	# anything was written
+	if options.stealth:
+		options = options.replace(quiet=True, no_report=True)
+	if not tl:
+		tl = Tee_Logger.teeLogger(suppressPrintout=options.quiet)
+	if not options.directories:
+		raise ValueError("At least one output directory must be provided")
+	# before any pass runs; the command refuses it as an invalid argument
+	if 'simultaneous' in options.modes and options.process_count < 2:
+		raise ValueError("simultaneous mode requires process_count >= 2")
+	# one os.stat per temp file, for the checks and for what has to be laid out before a pass reads it
+	scan = scan_run_files(options)
+	process_count = options.process_count
+	if notes is None:
+		process_count, notes = check_run(options, tl, scan, simultaneous_write_count)
+	try:
+		return run_passes(options, tl, process_count, notes, scan, tuning_attempt,
+			simultaneous_split(process_count, simultaneous_write_count), **settings)
+	finally:
+		if options.cleanup:
+			to_the_end(cleanup_run, options, process_count)
+
+def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultaneous_roles, simultaneous_run_id=None,
+		simultaneous_skip_layout=False, simultaneous_skip_cleanup=False):
 	# read before the tuning override below: attempts must keep the digits off the JSON's stdout too
 	json_to_stdout = options.json_path == '-'
 	if tuning_attempt:
 		# an attempt only feeds the tuner: no report files, no short reports, no timeline
 		options = options.replace(no_report=True, message_end_point_address=None, json_path=None, timeline=False)
-	if options.stealth:
-		options = options.replace(quiet=True, no_report=True)
-	# locals: the checks below may lower process_count or zero file_count, and the caller's
-	# options never change (tuning reuses them for every attempt)
 	started = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
 	file_size = int(options.file_size)
-	file_count = options.file_count
-	process_count = options.process_count
 	modes = options.modes
+	file_count = 0 if modes == ['benchmark'] else options.file_count
 	quiet = options.quiet
 	zeros = options.zeros
 	unique = options.unique
@@ -1918,111 +2080,27 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 	# buffer, the whole file or one block
 	buffer_size = content_size(file_size, block_size)
 	read_size = block_size or file_size
-	if not tl:
-		tl = Tee_Logger.teeLogger(suppressPrintout=quiet)
-	if not directories:
-		raise ValueError("At least one output directory must be provided")
-	# before any pass runs; the command refuses it as an invalid argument
-	if 'simultaneous' in modes and process_count < 2:
-		raise ValueError("simultaneous mode requires process_count >= 2")
-	for output_dir in directories:
-		os.makedirs(output_dir, exist_ok=True)
-	primary_directory = directories[0]
-	mountinfo = read_mountinfo()
-	dedup_notes = []
-	# index and benchmark write no file data, so dedup cannot skew them
-	if not unique and not tuning_attempt and any(mode not in ('index', 'benchmark', 'meta') for mode in modes):
-		dedup_notes = [note for note in (dedup_warning(d, mountinfo) for d in directories) if note]
-	cache_notes = []
-	if not tuning_attempt and any(mode in ('read', 'random', 'comprehensive', 'simultaneous') for mode in modes):
-		cache_notes = [note for note in (cache_warning(d, mountinfo) for d in directories) if note]
-	for note in dedup_notes + cache_notes:
-		tl.teelog(note, level='warning')
+	write_count, read_count = simultaneous_roles
 	processes = []
 	# result key -> its record (add_key())
 	keys = {}
 	start_notes = []
 	start_late = []
-	scan = None
-	if any(mode in ('write', 'random', 'read') for mode in modes):
-		# one os.stat per temp file, for the free-space check and for what has to be laid out before a pass reads it
-		scan = scan_worker_files(directories, process_count, file_count, file_size)
 	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
-	missing = [counter for counter, (_, wrong) in enumerate(scan or []) if wrong]
-	# --verify asks whether the files an earlier run wrote are still there and whole: until a pass of this run has written
-	# them, a read reports one that is not, and nothing is written in its place (nor is room or memory for it needed)
-	checking = verify
-	if verify and next((mode for mode in modes if mode in ('write', 'read', 'random', 'comprehensive')), None) == 'read':
-		scan = [(existing, 0) for existing, _ in scan]
-	# a layout pass counts too: with -bs its workers hold more than the readers after it
-	process_memory = memory_per_process([*modes, 'layout'] if any(wrong for _, wrong in scan or []) else modes, buffer_size,
-		file_count, options.timeline, read_size)
-	estimatedTotalMemory = process_memory * process_count
-	if modes == ['benchmark']:
-		file_count = 0
-	phyFreeMemory, swapMemory = read_meminfo()
-	# warn if the estimated total memory is more than 90% of the total free memory
-	if phyFreeMemory + swapMemory > 0 and estimatedTotalMemory > phyFreeMemory + swapMemory:
-		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
-		tl.teeerror(f"Physical available memory: {format_bytes(phyFreeMemory)}B")
-		tl.teeerror(f"Swap available memory: {format_bytes(swapMemory)}B")
-		tl.teeerror(f"Estimated total memory usage: {format_bytes(estimatedTotalMemory)}B")
-		# as many as fit: a smaller count runs the same first workers, on the same files. Simultaneous mode keeps a
-		# writer and a reader
-		fitting_count = max(int((phyFreeMemory + swapMemory) // process_memory), 2 if 'simultaneous' in modes else 1)
-		# the fewest a mode can run with may be the count it already has
-		if fitting_count < process_count:
-			process_count = fitting_count
-			tl.teeerror(f"Reducing the number of processes to {process_count}")
-	if 'simultaneous' in modes and simultaneous_write_count is not None and simultaneous_write_count > process_count - 1:
-		# the memory check may have cut process_count below the requested split
-		tl.teelog(f"Reducing simultaneous writers from {simultaneous_write_count} to {process_count - 1} to keep a reader", level='warning')
-		simultaneous_write_count = process_count - 1
-	estimatedTotalMemory = process_memory * process_count
-	missing = [counter for counter in missing if counter < process_count]
-	# the disk check needs the final process_count, but runs before the memory pause
-	needed, cow_extra = space_needed(modes, file_size, file_count, process_count, directories,
-		simultaneous_write_count=simultaneous_write_count, layout_worker_count=simultaneous_layout_workers,
-		skip_layout=simultaneous_skip_layout, mountinfo_lines=mountinfo, scan=scan)
-	if not check_free_space(needed, tl, mountinfo, cow_extra=None if tuning_attempt else cow_extra):
-		sys.exit(1)
-	if phyFreeMemory > 0 and estimatedTotalMemory > phyFreeMemory * 0.9:
-		tl.teeerror("Estimated total memory usage is more than 90% of the total non swap available memory.")
-		tl.teeerror("You may want to reduce the file size or the number of processes.")
-		tl.teeerror(f"Available memory: {format_bytes(phyFreeMemory)}B")
-		tl.teeerror(f"Estimated total memory usage: {format_bytes(estimatedTotalMemory)}B")
-		tl.teelog("If continuing, iotest will likely put very heavy pressure on swap memory and may lead to system crash.",level='critical')
-		tl.teelog(f"Exit now (press Ctrl+C) or iotest will continue anyway in {MEMORY_WARNING_PAUSE} seconds...",level='critical')
-		time.sleep(MEMORY_WARNING_PAUSE)
-		tl.teelog("Warning! Continuing anyway... ",level='warning')
-	# recorded before any worker writes, so -cl after tuning also covers an attempt that
-	# never finished (Ctrl+C, a failing report write, ...). Not before the pause: a run that is stopped
-	# there has written nothing, and the files are an earlier run's
-	process_counts.append(process_count)
-	if any(mode in WORKER_FILE_MODES for mode in modes):
-		note_worker_run(process_count)
+	missing = [counter for counter, (_, wrong) in enumerate(scan[:process_count]) if wrong]
+	checking = verifies_first(options)
 	with Manager() as manager:
 		# bench mark file generation performance first
 		results = manager.list()
 		# workers record a timeline only with --timeline
 		timeline_passes = [] if options.timeline else None
 		pass_index = 0
-		is_simultaneous = 'simultaneous' in modes
-		if is_simultaneous:
-			if simultaneous_write_count is not None:
-				gen_benchmark_workers = simultaneous_write_count
-			else:
-				gen_benchmark_workers = process_count // 2
-		else:
-			gen_benchmark_workers = process_count
+		gen_benchmark_workers = write_count if 'simultaneous' in modes else process_count
 		# measured before the generation benchmark's processes compete for memory bandwidth
-		alloc_workers = read_buffer_workers(modes, process_count, simultaneous_write_count)
+		alloc_workers = read_buffer_workers(modes, process_count, read_count)
 		alloc_time = read_buffer_alloc_time(read_size, alloc_workers, measure_alloc_speed(read_size)) if alloc_workers else 0.0
 		benchmarked = False
-		if is_simultaneous and gen_benchmark_workers == 0:
-			genTimeCalc = 0
-			tl.teeprint("Skipping file generation benchmark (no write workers in simultaneous mode)")
-		elif all(mode in ('read', 'index', 'meta') for mode in modes):
+		if all(mode in ('read', 'index', 'meta') for mode in modes):
 			# it estimates how long workers take to generate data before the start barrier
 			genTimeCalc = 0
 			if 'meta' in modes:
@@ -2092,18 +2170,9 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 				# it renames and deletes every file
 				missing = list(range(process_count))
 			if mode == 'simultaneous':
-				if simultaneous_write_count is not None:
-					write_count = simultaneous_write_count
-					read_count = process_count - write_count
-				else:
-					write_count = process_count // 2
-					read_count = process_count - write_count
-				if write_count < 1 or read_count < 1:
-					raise ValueError("simultaneous mode requires at least 1 writer and 1 reader")
 				run_id = simultaneous_run_id or tl.currentDateTime
-				layout_worker_count = simultaneous_layout_workers if simultaneous_layout_workers is not None else process_count
 				try:
-					if not simultaneous_skip_layout and not lay_out(run_id, range(layout_worker_count)):
+					if not simultaneous_skip_layout and not lay_out(run_id, range(process_count)):
 						# the finally below still cleans the tree up
 						continue
 					write_results = manager.list()
@@ -2184,7 +2253,7 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 	# an explicit --timeline is written also with -nr (and -S), like --json
 	writes_timeline = timeline_passes is not None and bool(keys)
 	if writes_reports or writes_timeline:
-		report_base = os.path.join(primary_directory, report_base_name(modes, directories, file_size, file_count, process_count, tl.currentDateTime))
+		report_base = os.path.join(directories[0], report_base_name(modes, directories, file_size, file_count, process_count, tl.currentDateTime))
 	new_file = functools.partial(own_file_opener, None)
 	report = list(start_notes)
 	short_reports = []
@@ -2197,7 +2266,7 @@ def run_passes(options, tl, process_counts, tuning_attempt=False, simultaneous_w
 		planned_ops = record['planned_ops']
 		op_count = stats['ops'] + stats['failed'] if planned_ops is None else planned_ops
 		failed_note = f", {stats['failed']} of {op_count} ops failed" if failed else ''
-		storage_notes = dedup_notes + (cache_notes if 'read' in mode else [])
+		storage_notes = notes[0] + (notes[1] if 'read' in mode else [])
 		report.extend(format_key_report(mode, stats, record['late'], record['estimated'], zeros, storage_notes, planned_ops))
 		if not record['times']:
 			if options.message_end_point_address and failed:
@@ -2290,22 +2359,20 @@ def parse_modes(mode_args):
 			modes.extend(MODE_ALIASES[key])
 	return modes
 
-def _run_tuning_main(options, tl, process_count, simultaneous_write_count=None, simultaneous_session=None):
-	kwargs = simultaneous_session or {}
-	# tuning_attempt=True: no report files and no short reports
+def _run_tuning_main(options, tl, process_count, simultaneous_write_count=None, session=None):
+	# tuning_attempt=True: no report files and no short reports. session: what every run of the tuning is given
 	result = run_iotest(options.replace(process_count=process_count), tl=tl, tuning_attempt=True,
-		simultaneous_write_count=simultaneous_write_count, **kwargs)
+		simultaneous_write_count=simultaneous_write_count, **(session or {}))
 	failed = total_failed_ops(result)
 	if failed:
 		tl.teeerror(f"Tuning attempt had {failed} failed ops; not tuning against incomplete results.")
 		sys.exit(1)
 	return result
 
-def _finalize_tuning_run(options, tl, process_count, simultaneous_write_count=None, simultaneous_session=None):
+def _finalize_tuning_run(options, tl, process_count, simultaneous_write_count=None, session=None):
 	if not options.no_report or options.message_end_point_address or options.json_path or options.timeline:
-		kwargs = simultaneous_session or {}
 		result = run_iotest(options.replace(process_count=process_count), tl=tl,
-			simultaneous_write_count=simultaneous_write_count, **kwargs)
+			simultaneous_write_count=simultaneous_write_count, **(session or {}))
 		if total_failed_ops(result) or result['report_errors']:
 			sys.exit(1)
 
@@ -2323,17 +2390,15 @@ def measure_roles(result, roles, tl):
 def fewest_workers(run, counts, most):
 	# every tuner's search: the setting with the fewest workers that reached every target (None when none did), and
 	# whether it is within TUNING_TOLERANCE of them. counts: {role: workers} to start with (one entry for roles that
-	# share their workers); most: how many there are together. run(attempt, counts) runs one attempt and returns the
-	# counts it ran with (a memory cut can lower them), how many times its target each reached, and the setting to
-	# return for it. The next attempt goes where that points: in proportion, rounded up, since a worker too few misses
-	# the target, but with every target reached at least halfway down to the most workers that missed: storage that a few
-	# workers fill is no slower with fewer, and in proportion the count would crawl down to them or stop above. The search
-	# ends close to the targets, when it points to counts already tried or ran with them again, or at the attempt limit
+	# share their workers); most: how many there are together. run(attempt, counts) runs one attempt and returns how many
+	# times its target each reached, and the setting to return for it. The next attempt goes where that points: in
+	# proportion, rounded up, since a worker too few misses the target, but with every target reached at least halfway down
+	# to the most workers that missed: storage that a few workers fill is no slower with fewer, and in proportion the count
+	# would crawl down to them or stop above. The search ends close to the targets, when it points to counts already tried,
+	# or at the attempt limit
 	tried, missed, best, fewest, close = [], {}, None, None, False
 	for attempt in range(1, MAX_TUNING_ATTEMPTS + 1):
-		counts, reached, setting = run(attempt, counts)
-		# the counts that ran: those asked for before a memory cut may still come about with another split
-		again = counts in tried
+		reached, setting = run(attempt, counts)
 		tried.append(counts)
 		total = sum(counts.values())
 		met = min(reached.values()) >= 1
@@ -2358,7 +2423,7 @@ def fewest_workers(run, counts, most):
 			# more than there are: all there are, between two roles in the ratio they asked for
 			shares = estimate_simultaneous_split(most, *counts.values()) if len(counts) == 2 else (most,)
 			counts = dict(zip(counts, shares))
-		if again or counts in tried:
+		if counts in tried:
 			break
 	return best, close
 
@@ -2370,23 +2435,21 @@ def give_up_tuning(tl, process_count):
 	tl.teeerror(f"No attempt reached the target throughput, with process_count={process_count} at most. Not increasing process_count.")
 	sys.exit(1)
 
-def tune_process_count(options, tl, targets):
+def tune_process_count(options, tl, targets, session):
 	# plain passes: every role runs with the one process count
 	most = options.process_count
 	tl.teeprint(f"Target throughput tuning: {format_throughput(targets, {})}, starting process_count={most}")
 	def run(attempt, counts):
-		result = _run_tuning_main(options, tl, counts['processes'])
-		process_count = result['process_count']
-		measured = measure_roles(result, targets, tl)
+		process_count = counts['processes']
+		measured = measure_roles(_run_tuning_main(options, tl, process_count, session=session), targets, tl)
 		tl.teeprint(f"tpt attempt {attempt}: pc={process_count} {format_throughput(measured, targets)}")
-		reached = min(measured[role] / target for role, target in targets.items())
-		return {'processes': process_count}, {'processes': reached}, (process_count, measured)
+		return {'processes': min(measured[role] / target for role, target in targets.items())}, (process_count, measured)
 	best, close = fewest_workers(run, {'processes': most}, most)
 	if best is None:
 		give_up_tuning(tl, most)
 	process_count, measured = best
 	accept_tuning(tl, f"process_count={process_count}", close, measured, targets)
-	_finalize_tuning_run(options, tl, process_count)
+	_finalize_tuning_run(options, tl, process_count, session=session)
 
 def estimate_simultaneous_split(process_count, write_target, read_target):
 	total_target = write_target + read_target
@@ -2394,49 +2457,31 @@ def estimate_simultaneous_split(process_count, write_target, read_target):
 	read_count = process_count - write_count
 	return write_count, read_count
 
-def tune_simultaneous(options, tl, targets):
+def tune_simultaneous(options, tl, targets, session):
 	# its attempts, and its final run, benchmark generation for this long
 	options = options.replace(benchmark_time=SIMULTANEOUS_TUNING_BENCHMARK_TIME)
 	max_pc = options.process_count
 	directories = options.directories
-	for output_dir in directories:
-		os.makedirs(output_dir, exist_ok=True)
 	run_id = tl.currentDateTime
-	layout_workers = max(max_pc - 1, 1)
 	# every run reads the layout written here, once, and leaves the tree for the next
-	sim_session = {'simultaneous_run_id': run_id, 'simultaneous_skip_layout': True, 'simultaneous_skip_cleanup': True}
+	session = dict(session, simultaneous_run_id=run_id, simultaneous_skip_layout=True, simultaneous_skip_cleanup=True)
 	both = len(targets) == 2
-	if both:
-		write_count, read_count = estimate_simultaneous_split(max_pc, targets['write'], targets['read'])
-	else:
-		write_count, read_count = max_pc // 2, max_pc - max_pc // 2
+	write_count, read_count = estimate_simultaneous_split(max_pc, targets['write'], targets['read']) if both else simultaneous_split(max_pc)
 	tl.teeprint(f"Simultaneous throughput tuning: {format_throughput(targets, {})}, starting process_count={max_pc} "
 		f"({write_count} writers + {read_count} readers{' from target ratio' if both else ''})")
 	# the attempts need only the simultaneous pass, whatever passes the final run has beside it
 	attempt_options = options.replace(modes=['simultaneous'])
-	workers = max_pc
 	def run(attempt, counts):
-		nonlocal workers
 		# with one target its role is tuned, and the other role has the other workers
-		process_count = sum(counts.values()) if both else workers
-		writers = counts['write'] if 'write' in counts else max(process_count - counts['read'], 1)
-		result = _run_tuning_main(attempt_options, tl, process_count, writers, simultaneous_session=sim_session)
-		# the memory check may have cut it: the next split is of the workers that ran
-		workers = min(workers, result['process_count'])
+		writers = counts['write'] if 'write' in counts else max_pc - counts['read']
+		readers = counts['read'] if 'read' in counts else max_pc - writers
+		result = _run_tuning_main(attempt_options, tl, writers + readers, writers, session=session)
 		measured = measure_roles(result, ('write', 'read'), tl)
-		ran = result['mode_process_counts']
-		tl.teeprint(f"tpt attempt {attempt}: pc={result['process_count']} ({ran['write']}w+{ran['read']}r) "
-			f"{format_throughput(measured, targets)}")
-		return ({role: ran[role] for role in targets}, {role: measured[role] / target for role, target in targets.items()},
-			(ran['write'], ran['read'], measured))
-	# the layout is written here, outside run_iotest(), so check before it; the split
-	# can move to max_pc - 1 writers while tuning
-	needed, _ = space_needed(['simultaneous'], options.file_size, options.file_count, max_pc, directories,
-		simultaneous_write_count=max_pc - 1, layout_worker_count=layout_workers)
-	if not check_free_space(needed, tl):
-		sys.exit(1)
+		tl.teeprint(f"tpt attempt {attempt}: pc={writers + readers} ({writers}w+{readers}r) {format_throughput(measured, targets)}")
+		return {role: measured[role] / target for role, target in targets.items()}, (writers, readers, measured)
 	try:
-		layout_failures = run_layout(options.file_count, options.file_size, directories, run_id, range(layout_workers),
+		# the split can move to all but one of them reading
+		layout_failures = run_layout(options.file_count, options.file_size, directories, run_id, range(max_pc - 1),
 			options.quiet, options.zeros, tl, options.unique, effective_block_size(options.block_size, options.file_size),
 			options.verify)
 		if layout_failures:
@@ -2447,30 +2492,22 @@ def tune_simultaneous(options, tl, targets):
 			give_up_tuning(tl, max_pc)
 		write_count, read_count, measured = best
 		accept_tuning(tl, f"{write_count} writers + {read_count} readers", close, measured, targets)
-		_finalize_tuning_run(options, tl, write_count + read_count, write_count, simultaneous_session=sim_session)
+		_finalize_tuning_run(options, tl, write_count + read_count, write_count, session=session)
 	finally:
 		to_the_end(cleanup_simultaneous_tree, directories, run_id)
 		tl.teeprint("Simultaneous mode: cleaned up temporary files.")
 
 def tune_for_targets(options, tl, write_target, read_target):
-	global largest_worker_run
-	if 'simultaneous' not in options.modes:
-		# once up front: attempts check space quietly; tune_simultaneous checks its own layout
-		for output_dir in options.directories:
-			os.makedirs(output_dir, exist_ok=True)
-		needed, cow_extra = space_needed(options.modes, options.file_size, options.file_count,
-			options.process_count, options.directories)
-		if not check_free_space(needed, tl, cow_extra=cow_extra):
-			sys.exit(1)
-	# clean up once at the end, not in each run: a read attempt would have to lay its files out again
-	largest_worker_run = 0
+	# asked once for every run of the tuning, which has at most this many processes
+	process_count, notes = check_run(options, tl, scan_run_files(options), tuning=True)
 	targets = {role: target for role, target in (('write', write_target), ('read', read_target)) if target}
 	tune = tune_simultaneous if 'simultaneous' in options.modes else tune_process_count
 	try:
-		tune(options.replace(cleanup=False), tl, targets)
+		# clean up once at the end, not in each run: a read attempt would have to lay its files out again
+		tune(options.replace(process_count=process_count, cleanup=False), tl, targets, {'notes': notes})
 	finally:
 		if options.cleanup:
-			to_the_end(cleanup_run, options, largest_worker_run)
+			to_the_end(cleanup_run, options, process_count)
 
 def parse_size_arg(size_arg, unitless_as_mb=True):
 	size_arg = str(size_arg).strip().lower()

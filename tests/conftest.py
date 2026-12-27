@@ -88,6 +88,25 @@ def spy_processes(iotest_mod, monkeypatch):
 
 
 @pytest.fixture
+def memory_left(iotest_mod, monkeypatch):
+    # what a run finds of memory and swap, whatever the machine or its container has. The pause of the warning is skipped:
+    # returned are the main process's sleeps (the sleeps of forked workers land in their own copies)
+    def _left(memory, swap=0, limited=False):
+        monkeypatch.setattr(iotest_mod, "available_memory", lambda mountinfo_lines: (int(memory), int(swap), limited))
+        monkeypatch.setattr(iotest_mod.time, "sleep", sleeps.append)
+        return sleeps
+
+    sleeps = []
+    return _left
+
+
+@pytest.fixture
+def bare_workers(iotest_mod, monkeypatch):
+    # a worker takes nothing beside its test data and its results: for tests that count small buffers
+    monkeypatch.setattr(iotest_mod, "worker_memory", lambda: 0)
+
+
+@pytest.fixture
 def make_tl(tmp_path):
     def _make(**kwargs):
         kwargs.setdefault("systemLogFileDir", str(tmp_path / "logs"))

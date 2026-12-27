@@ -1,6 +1,10 @@
+import math
 import os
 import re
+import subprocess
+import sys
 import tracemalloc
+import types
 
 import pytest
 
@@ -119,35 +123,252 @@ def test_buffer_memory_per_mode(iotest_mod, modes, contents, reads):
     assert iotest_mod.buffer_memory(modes, 1, 1) == contents + reads
 
 
-@pytest.mark.parametrize("prepared,block_size,expected_pc", [(True, None, 4), (False, None, 4), (True, 128, 4), (False, 128, 1)])
-def test_memory_guard_counts_read_buffers_and_the_layout_before_them(run_main, iotest_mod, monkeypatch, prepared, block_size, expected_pc):
+@pytest.mark.parametrize("missing,block_size,expected_pc", [
+    (0, None, 4), (4, None, 4), (0, 512, 4), (4, 512, 2),
+    # the layout pass has one worker, which holds no more than the readers after it: 3.73.0 counted a file for all 4
+    (1, 512, 4)])
+def test_memory_guard_counts_read_buffers_and_the_layout_before_them(run_main, iotest_mod, work_dir, memory_left, bare_workers, missing,
+                                                                     block_size, expected_pc):
     # just enough for 4 read workers, which hold only a read buffer. A layout pass runs before them, not in them: its
     # workers hold a file each, no more than the readers do, unless the readers go block by block
     available = int(4 * iotest_mod.memory_per_process(["read"], 1024, 1, read_size=block_size)) + 1
-    if prepared:
-        run_main(["write"], process_count=4)
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (available, 0))
+    run_main(["write"], process_count=4)
+    for counter in range(missing):
+        (work_dir / f"{counter:04d}" / "temp_1.bin").unlink()
+    memory_left(available)
     result = run_main(["read"], process_count=4, block_size=block_size)
     assert result["process_count"] == expected_pc
 
 
-def test_memory_cut_keeps_at_least_one_simultaneous_reader(run_main, iotest_mod, monkeypatch):
+@pytest.mark.parametrize("modes,process_count,fewest", [(["write"], 4, "1 process"), (["simultaneous"], 4, "2 processes")])
+def test_a_run_whose_fewest_workers_do_not_fit_is_refused(run_main, work_dir, memory_left, rec_tl, modes, process_count, fewest):
+    # 3.73.0 warned, waited 15 s and went on: a process of 200 GiB takes a machine down as well as 36 of 3 GiB
+    sleeps = memory_left(100 * MiB, 100 * MiB)
+    with pytest.raises(SystemExit) as exit_info:
+        run_main(modes, process_count=process_count, file_size=200 * MiB, tl=rec_tl)
+    assert exit_info.value.code == 1
+    assert any(m.startswith(f"Not even {fewest} would fit. Nothing was written. Reduce -fs or -fc, or give -bs") for m in rec_tl.printed)
+    assert list(work_dir.iterdir()) == [] and sleeps == []
+
+
+def test_a_run_that_fits_with_the_swap_is_warned_not_refused(run_main, memory_left, rec_tl):
+    # the file fits, its margin does not
+    sleeps = memory_left(1 * MiB, 32 * MiB)
+    result = run_main(["write"], file_size=8 * MiB, tl=rec_tl)
+    assert result["process_count"] == 1
+    assert sleeps[0] == 15
+
+
+# as macOS's vm_stat prints it (the figures are made up): what is free, holds files or was let go of counts
+VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                5041.
+Pages active:                            119474.
+Pages inactive:                          118081.
+Pages speculative:                         1220.
+Pages throttled:                              0.
+Pages wired down:                        104367.
+Pages purgeable:                           1541.
+"Translation faults":                1131442372.
+Pages copy-on-write:                   62146098.
+Pages zero filled:                    621498323.
+Pages reactivated:                     33716497.
+Pages purged:                          15262317.
+File-backed pages:                        81543.
+Anonymous pages:                         157232.
+Pages stored in compressor:              380121.
+Pages occupied by compressor:            152683.
+Decompressions:                        51205312.
+Compressions:                          62218212.
+Pageins:                               19874123.
+Pageouts:                                225341.
+Swapins:                                2154321.
+Swapouts:                               2671234.
+"""
+
+
+def test_a_mac_has_its_free_pages_and_its_file_cache_and_no_swap(iotest_mod, monkeypatch):
+    def run(command, **kwargs):
+        assert command == ["vm_stat"]
+        return types.SimpleNamespace(stdout=VM_STAT)
+
+    monkeypatch.setattr(iotest_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(iotest_mod.subprocess, "run", run)
+    assert iotest_mod.read_meminfo() == ((5041 + 1541 + 81543) * 16384, 0)
+
+
+@pytest.mark.parametrize("answer", [FileNotFoundError(2, "vm_stat"), subprocess.TimeoutExpired("vm_stat", 5), "nothing it knows"])
+def test_a_mac_that_does_not_say_what_it_has_has_no_limit(iotest_mod, monkeypatch, answer):
+    def run(command, **kwargs):
+        if isinstance(answer, str):
+            return types.SimpleNamespace(stdout=answer)
+        raise answer
+
+    monkeypatch.setattr(iotest_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(iotest_mod.subprocess, "run", run)
+    assert iotest_mod.read_meminfo() == (math.inf, 0)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the Mac's own vm_stat")
+def test_this_mac_says_what_it_has(iotest_mod):
+    memory, swap = iotest_mod.read_meminfo()
+    whole = int(subprocess.run(["sysctl", "-n", "hw.memsize"], stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout)
+    assert 0 < memory < whole and swap == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux's /proc/meminfo")
+def test_this_linux_says_what_it_has(iotest_mod):
+    memory, swap = iotest_mod.read_meminfo()
+    assert 0 < memory < os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") and swap >= 0
+
+
+V2_MOUNT = "35 24 0:30 / {point} rw,nosuid shared:9 - cgroup2 cgroup2 rw,nsdelegate"
+V1_MOUNTS = ["30 24 0:26 {root} {point}/cpu,cpuacct rw,nosuid shared:10 - cgroup cgroup rw,cpuacct,cpu",
+             "31 24 0:27 {root} {point}/memory rw,nosuid shared:11 - cgroup cgroup rw,memory"]
+V1_NO_LIMIT = 9223372036854771712
+GiB = 2**30
+
+
+@pytest.fixture
+def control_groups(iotest_mod, monkeypatch, tmp_path):
+    """Makes this process's control groups: lines of its /proc/self/cgroup, mountinfo lines (their {point} is the folder below
+    which the groups are) and {folder: {file: content}}; the host has 64 GiB of memory and 16 GiB of swap left. Returns the
+    answer of available_memory()."""
+    def _groups(cgroup_lines, mount_lines, groups, root="/"):
+        for folder, files in groups.items():
+            (tmp_path / folder).mkdir(parents=True, exist_ok=True)
+            for name, content in files.items():
+                (tmp_path / folder / name).write_text(f"{content}\n")
+        own = tmp_path / "self_cgroup"
+        own.write_text("".join(line + "\n" for line in cgroup_lines))
+        real_open = open
+        monkeypatch.setattr(iotest_mod, "open", lambda path, *a, **k: real_open(own if path == "/proc/self/cgroup" else path, *a, **k),
+                            raising=False)
+        monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (64 * GiB, 16 * GiB))
+        return iotest_mod.available_memory([line.format(point=tmp_path, root=root) for line in mount_lines])
+
+    return _groups
+
+
+def v2(maximum, current, swap_max="max", swap_current=0, cache=0, high="max"):
+    return {"memory.max": maximum, "memory.current": current, "memory.high": high, "memory.swap.max": swap_max,
+            "memory.swap.current": swap_current, "memory.stat": f"anon 5\ninactive_file {cache}\nactive_file {cache}"}
+
+
+def v1(limit, usage, memsw_limit=V1_NO_LIMIT, memsw_usage=0, cache=0):
+    # its own figures beside those with the groups below it
+    return {"memory.limit_in_bytes": limit, "memory.usage_in_bytes": usage, "memory.memsw.limit_in_bytes": memsw_limit,
+            "memory.memsw.usage_in_bytes": memsw_usage,
+            "memory.stat": f"inactive_file 1\nactive_file 1\ntotal_inactive_file {cache}\ntotal_active_file {cache}"}
+
+
+posix_paths = pytest.mark.skipif(sys.platform == "win32", reason="control groups are Linux's")
+
+
+@posix_paths
+@pytest.mark.parametrize("groups,expected", [
+    # no limit anywhere, as on a host without a batch system
+    ({"a": v2("max", GiB), "a/b": v2("max", GiB)}, (64 * GiB, 16 * GiB, False)),
+    # the process's own group: what it has left, its file cache included, and what it may swap
+    ({"a": v2("max", GiB), "a/b": v2(4 * GiB, 2 * GiB, 1 * GiB, 0, cache=GiB // 4)}, (2.5 * GiB, 1 * GiB, True)),
+    # a group above it, whose use counts what the other groups in it take
+    ({"a": v2(8 * GiB, 7 * GiB, 0), "a/b": v2(4 * GiB, 0)}, (1 * GiB, 0, True)),
+    # above memory.high a process is slowed down until it stands still
+    ({"a": v2("max", GiB, high=3 * GiB), "a/b": v2("max", 0)}, (2 * GiB, 16 * GiB, True)),
+    # more in use than the limit that somebody has just lowered
+    ({"a": v2("max", GiB), "a/b": v2(GiB, 2 * GiB)}, (0, 16 * GiB, True)),
+    # a limit beyond what the host has left
+    ({"a": v2("max", GiB), "a/b": v2(100 * GiB, 0)}, (64 * GiB, 16 * GiB, False)),
+])
+def test_the_limit_of_a_cgroup_v2_counts(control_groups, groups, expected):
+    assert control_groups(["0::/a/b"], [V2_MOUNT], groups) == expected
+
+
+@posix_paths
+@pytest.mark.parametrize("groups,expected", [
+    ({"memory/job": v1(V1_NO_LIMIT, 0)}, (64 * GiB, 16 * GiB, False)),
+    # memory and swap together have a limit of their own: here no swap at all, then half a GiB
+    ({"memory/job": v1(4 * GiB, 1 * GiB, 4 * GiB, 1 * GiB, cache=GiB // 4)}, (3.5 * GiB, 0, True)),
+    ({"memory/job": v1(4 * GiB, 1 * GiB, 5 * GiB, 1.5 * GiB)}, (3 * GiB, 0.5 * GiB, True)),
+    # the job above its step
+    ({"memory/job": v1(2 * GiB, 0), "memory/job/step": v1(V1_NO_LIMIT, 0)}, (2 * GiB, 16 * GiB, True)),
+])
+def test_the_limit_of_a_cgroup_v1_counts(control_groups, groups, expected):
+    # CentOS 7, with Slurm's groups for example
+    own = "/job/step" if "memory/job/step" in groups else "/job"
+    lines = ["9:cpuacct,cpu:/other", f"4:memory:{own}", "1:name=systemd:/user.slice"]
+    groups = {folder: {name: int(content) if isinstance(content, float) else content for name, content in files.items()}
+              for folder, files in groups.items()}
+    assert control_groups(lines, V1_MOUNTS, groups) == expected
+
+
+@posix_paths
+def test_a_cgroup_v1_without_swap_accounting_leaves_the_hosts_swap(control_groups):
+    files = v1(4 * GiB, 1 * GiB)
+    del files["memory.memsw.limit_in_bytes"], files["memory.memsw.usage_in_bytes"]
+    assert control_groups(["4:memory:/job"], V1_MOUNTS, {"memory/job": files}) == (3 * GiB, 16 * GiB, True)
+
+
+@posix_paths
+@pytest.mark.parametrize("line,mount,root", [
+    # Docker on CentOS 7: the container sees its own group mounted, and its path on the host
+    ("4:memory:/docker/0123", V1_MOUNTS[1], "/docker/0123"),
+    # a mount of some other group: the top of what can be seen
+    ("4:memory:/docker/0123", V1_MOUNTS[1], "/docker/4567"),
+    # cgroup v2 in a namespace of its own
+    ("0::/", V2_MOUNT.replace("{point}", "{point}/memory"), "/"),
+])
+def test_a_container_that_sees_only_its_own_group(control_groups, line, mount, root):
+    files = dict(v1(4 * GiB, 1 * GiB), **v2("max", 0)) if "memory:" in line else v2(4 * GiB, 1 * GiB)
+    assert control_groups([line], [mount], {"memory": files}, root=root) == (3 * GiB, 16 * GiB, True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux's control groups")
+def test_this_hosts_control_groups_are_read(iotest_mod):
+    memory, swap, limited = iotest_mod.available_memory(iotest_mod.read_mountinfo())
+    assert 0 < memory <= iotest_mod.read_meminfo()[0] * 1.5
+    assert swap >= 0
+
+
+def test_a_run_says_that_the_limit_is_a_containers(run_main, iotest_mod, memory_left, rec_tl):
+    memory_left(2.5 * iotest_mod.memory_per_process(["write"], 1024, 1), limited=True)
+    assert run_main(["write"], process_count=4, tl=rec_tl)["process_count"] == 2
+    assert any(m.startswith("Physical available memory: ") and m.endswith("B (what the memory limit of this container or batch job leaves)")
+               for m in rec_tl.printed)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="parses Linux /proc/self/mountinfo with POSIX paths")
+@pytest.mark.parametrize("fstype,process_count", [("tmpfs", 2), ("ramfs", 2), ("ext4", 4)])
+def test_test_files_that_are_in_memory_count(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers, fstype, process_count):
+    # 4 workers hold a file of 1 MiB each, and leave 4 of them: with room for 14 MiB 2 workers fit where the files are in memory
+    lines = ["36 1 0:50 / / rw - ext4 /dev/sda1 rw", f"37 36 0:51 / {os.path.realpath(work_dir)} rw - {fstype} none rw"]
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
+    memory_left(14 * MiB)
+    result = run_main(["write"], process_count=4, file_count=4, file_size=MiB)
+    assert result["process_count"] == process_count
+
+
+@pytest.mark.parametrize("use_numpy", [False, True])
+def test_generating_data_takes_little_beside_the_buffer(iotest_mod, monkeypatch, use_numpy):
+    # 3.73.0 took 49 MiB a worker beside its 30 MiB file, which no estimate counted
+    if use_numpy and not iotest_mod.numpy_available:
+        pytest.skip("needs numpy")
+    monkeypatch.setattr(iotest_mod, "numpy_available", use_numpy)
+    assert traced_peak(iotest_mod.almost_urandom, 32 * MiB) < 36 * MiB
+
+
+def test_memory_cut_keeps_at_least_one_simultaneous_reader(run_main, iotest_mod, memory_left):
     # memory for 2.5 simultaneous workers: 2 processes fit, fewer than the 3 writers asked for;
     # the split must shrink to 1 + 1, not fail with 0 readers
     available = int(2.5 * iotest_mod.memory_per_process(["simultaneous"], 1024, 1))
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (available, 0))
+    memory_left(available)
     result = run_main(["simultaneous"], process_count=4, simultaneous_write_count=3)
     assert result["process_count"] == 2
     assert result["mode_process_counts"] == {"write": 1, "read": 1}
 
 
-def test_memory_warning_waits_as_long_as_it_says(run_main, iotest_mod, monkeypatch, rec_tl):
+def test_memory_warning_waits_as_long_as_it_says(run_main, iotest_mod, memory_left, rec_tl):
     # little RAM but plenty of swap: no process cut, but the 90% warning pauses before the run
-    sleeps = []
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: sleeps.append(s))
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (1000, 10**9))
+    sleeps = memory_left(1000, 10**9)
     run_main(["write"], tl=rec_tl)
     (line,) = [m for m in rec_tl.logged if "continue anyway in" in m]
     said = int(re.search(r"continue anyway in (\d+) seconds", line).group(1))
@@ -155,22 +376,21 @@ def test_memory_warning_waits_as_long_as_it_says(run_main, iotest_mod, monkeypat
     assert sleeps[0] == said == 15
 
 
-def test_memory_cut_keeps_two_simultaneous_processes(run_main, iotest_mod, monkeypatch, rec_tl):
-    # memory for 1.5 simultaneous workers: one process would leave no reader, so the cut keeps a writer and a reader
-    available = int(1.5 * iotest_mod.memory_per_process(["simultaneous"], 1024, 1))
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (available, 0))
+def test_memory_cut_keeps_two_simultaneous_processes(run_main, iotest_mod, memory_left, bare_workers, rec_tl):
+    # memory for 1.9 simultaneous workers, with the margin: one process would leave no reader, so the cut keeps a writer and a
+    # reader, whose files themselves do fit
+    available = int(1.9 * iotest_mod.memory_per_process(["simultaneous"], 1024, 1))
+    memory_left(available)
     result = run_main(["simultaneous"], process_count=4, tl=rec_tl)
     assert result["process_count"] == 2
     assert result["mode_process_counts"] == {"write": 1, "read": 1}
     assert "Reducing the number of processes to 2" in rec_tl.printed
 
 
-def test_memory_cut_says_nothing_when_the_floor_keeps_the_count(run_main, iotest_mod, monkeypatch, rec_tl):
-    # memory for 1.5 simultaneous workers, and the run asks for 2: it does not fit, but 2 is the fewest it can have
-    available = int(1.5 * iotest_mod.memory_per_process(["simultaneous"], 1024, 1))
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (available, 0))
+def test_memory_cut_says_nothing_when_the_floor_keeps_the_count(run_main, iotest_mod, memory_left, bare_workers, rec_tl):
+    # memory for 1.9 simultaneous workers, and the run asks for 2: with the margin it does not fit, but 2 is the fewest it can have
+    available = int(1.9 * iotest_mod.memory_per_process(["simultaneous"], 1024, 1))
+    memory_left(available)
     result = run_main(["simultaneous"], process_count=2, tl=rec_tl)
     assert result["process_count"] == 2
     assert any(m.startswith("Estimated total memory usage is more than the all available memory") for m in rec_tl.printed)
@@ -229,13 +449,12 @@ def test_generation_benchmark_runs_only_when_workers_generate_data(run_main, rec
     assert any("Skipping file generation benchmark" in m for m in rec_tl.printed) == skipped
 
 
-def test_memory_cut_keeps_the_files_of_the_first_workers(run_main, iotest_mod, monkeypatch):
+def test_memory_cut_keeps_the_files_of_the_first_workers(run_main, iotest_mod, memory_left):
     # a -pc 12 write leaves 0000..0011. The memory fits 9 workers: they are 0000..0008, whose files are all there
     read_only = iotest_mod.memory_per_process(["read"], 1024, 1)
     available = int(9 * read_only) + 1
     run_main(["write"], process_count=12)
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (available, 0))
+    memory_left(available)
     result = run_main(["read"], process_count=12)
     assert result["process_count"] == 9
 
@@ -280,7 +499,7 @@ def test_every_mode_has_its_per_op_figures(iotest_mod):
         ("simultaneous", 1),
     ],
 )
-def test_memory_per_process_counts_every_op_at_its_modes_figure(iotest_mod, mode, ops_per_file):
+def test_memory_per_process_counts_every_op_at_its_modes_figure(iotest_mod, bare_workers, mode, ops_per_file):
     per_process = iotest_mod.memory_per_process
     result, timeline = iotest_mod.RESULT_BYTES_PER_OP[mode], iotest_mod.TIMELINE_BYTES_PER_OP[mode]
     buffers = per_process([mode], 1024, 0)
@@ -290,7 +509,7 @@ def test_memory_per_process_counts_every_op_at_its_modes_figure(iotest_mod, mode
         buffers + 1000 * ops_per_file * (result + timeline))
 
 
-def test_memory_per_process_adds_the_modes_ops_to_the_buffers(iotest_mod):
+def test_memory_per_process_adds_the_modes_ops_to_the_buffers(iotest_mod, bare_workers):
     per_process = iotest_mod.memory_per_process
     result, timeline = iotest_mod.RESULT_BYTES_PER_OP, iotest_mod.TIMELINE_BYTES_PER_OP
     # the data buffers, as before
@@ -308,11 +527,10 @@ def test_memory_per_process_adds_the_modes_ops_to_the_buffers(iotest_mod):
 
 
 @pytest.mark.parametrize("timeline", [False, True])
-def test_memory_guard_counts_the_ops_of_a_meta_run(run_main, iotest_mod, monkeypatch, rec_tl, timeline):
+def test_memory_guard_counts_the_ops_of_a_meta_run(run_main, iotest_mod, memory_left, rec_tl, timeline):
     # room for 2.5 processes' results (and timeline): 2 of the 4 run
     per_process = iotest_mod.memory_per_process(["meta"], 1024, 100, timeline=timeline)
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (int(2.5 * per_process), 0))
+    memory_left(int(2.5 * per_process))
     result = run_main(["meta"], process_count=4, file_count=100, tl=rec_tl, timeline=timeline)
     assert result["process_count"] == 2
     assert f"Estimated total memory usage: {iotest_mod.format_bytes(4 * per_process)}B" in rec_tl.printed
@@ -391,7 +609,7 @@ def test_only_missing_and_wrong_size_files_are_written_for_a_read(run_main, iote
     assert {p: after[p] for p in before} == before
 
 
-def test_startup_stats_every_worker_file_once(run_main, iotest_mod, work_dir, monkeypatch):
+def test_startup_stats_every_worker_file_once(run_main, iotest_mod, work_dir, monkeypatch, memory_left):
     # isfile + getsize for what is missing and two more for the free-space check used to be four per file,
     # and a memory cut walked them again
     run_main(["write"], process_count=3, file_count=4)
@@ -404,8 +622,7 @@ def test_startup_stats_every_worker_file_once(run_main, iotest_mod, work_dir, mo
         return real(path, *args, **kwargs)
 
     per_worker = iotest_mod.memory_per_process(["read", "write"], 1024, 4)
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (int(2 * per_worker) + 1, 0))
+    memory_left(int(2 * per_worker) + 1)
     monkeypatch.setattr(iotest_mod.os, "stat", spy)
     result = run_main(["read", "write"], process_count=3, file_count=4)
     monkeypatch.setattr(iotest_mod.os, "stat", real)
@@ -432,7 +649,7 @@ def test_every_mode_has_its_buffer_count(iotest_mod):
     assert set(iotest_mod.BUFFER_COPIES) == set(iotest_mod.OPS_PER_FILE) | {"benchmark", "layout"}
 
 
-def test_index_and_meta_runs_reserve_no_buffer_memory(iotest_mod):
+def test_index_and_meta_runs_reserve_no_buffer_memory(iotest_mod, bare_workers):
     result = iotest_mod.RESULT_BYTES_PER_OP
     for modes in (["index"], ["meta"], ["index", "meta"]):
         ops = sum(iotest_mod.OPS_PER_FILE[mode] * result[mode] for mode in modes)
@@ -440,11 +657,10 @@ def test_index_and_meta_runs_reserve_no_buffer_memory(iotest_mod):
         assert iotest_mod.memory_per_process(modes, 2 ** 30, 10) == pytest.approx(10 * ops)
 
 
-def test_index_only_run_is_not_cut_for_buffers_it_never_holds(run_main, iotest_mod, monkeypatch):
+def test_index_only_run_is_not_cut_for_buffers_it_never_holds(run_main, iotest_mod, memory_left):
     # 4 workers' results fit; one 64 MiB buffer would not
     per_process = iotest_mod.memory_per_process(["index"], 64 * MiB, 10)
     assert per_process < 64 * MiB
-    monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (int(4 * per_process) + 1, 0))
+    memory_left(int(4 * per_process) + 1)
     result = run_main(["index"], process_count=4, file_count=10, file_size=64 * MiB)
     assert result["process_count"] == 4
