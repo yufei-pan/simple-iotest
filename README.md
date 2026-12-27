@@ -98,7 +98,7 @@ SIGKILL leaves the files where they are. A later `read` or `write` run with the 
 - Start delay: each pass starts at a common time, far enough ahead for the workers to start, make their file content (timed by the generation benchmark) and allocate their read buffers; the `Read buffer alloc time` and `Process start delay` lines show the estimate.
 - Late starts: workers wait for a common start time. If some reach it late (for example, a slow start under heavy load), the report adds a line such as `Late starts:  3 of 36 workers, up to 0.0412 s late (sync figures include the delay)` and a warning is logged, even without `-v`. The returned result also carries them as `late_starts`.
 - Memory in place of a disk: where `-d` is on a tmpfs, or on an overlay mounted `volatile` (the root of some containers), on which fsync does nothing, the figures are those of memory. On Linux iotest warns; give a directory on the disks, for a container one mounted into it.
-- Many processes: each takes 3 of the open files that `ulimit -n` allows. iotest raises the soft limit as far as the hard one lets it.
+- Many processes: each takes 3 of the open files that `ulimit -n` allows. iotest raises the soft limit as far as the run needs and the hard one lets it.
 
 ### Per-operation timeline
 With `-tl/--timeline`, iotest also writes `<name>_ops.csv` (next to the other result files, in the first `-d` directory), one row per attempted operation, so you can see SSD cache exhaustion, throttling or stalls over time. It is off by default, and `-tl` writes it even with `-nr` or `-S`. Columns: `pass` (1-based index of the pass in this run; a simultaneous run is one pass), `mode` (the pass's mode; the three passes of a `meta` run all say `meta`), `op` (`write`, `read`, `move`, `stat`, `index`, `create` or `unlink`), `worker` (the worker's name, as used for its directory: `0000`, `0001`, ...), `file_index` (1-based), `start_s` (seconds from the pass's common start time to the operation's start, 6 decimals; for a failed operation, when the attempt began), `duration_s` (6 decimals, empty for a failed operation) and `error` (empty on success, the error text on failure). Rows are sorted by pass, then `start_s`. Workers that died before reporting have no rows. Throughput tuning attempts do not record it; the final tuning run does.
@@ -209,8 +209,9 @@ options:
 ## Upgrading to 3.74.0 from 3.73.0
 
 The options, test files, CSV columns, JSON fields and timeline are unchanged. What a script can notice:
-- Exit 1 before anything is written: when even one process (`simultaneous`: two) needs more memory than the whole machine has, or than the limit of a container or a batch job leaves, where 3.73.0 warned, waited 15 seconds and went on; and when very many small files would fill the disk, as each now counts for whole blocks of 4 KiB.
-- Fewer processes than `-pc`, with a message, in more cases: on macOS, under the memory limit of a container or a batch job, with test files on a tmpfs, and with very many processes, which now count for 8 MiB each beside their test data (24 MiB on macOS). The JSON's `process_count` of a result says how many ran, as before.
+- Exit 1 before anything is written: when even one process (`simultaneous`: two) needs more memory than the whole machine has, or than the limit of a container or a batch job leaves, where 3.73.0 warned, waited 15 seconds and went on; and when very many small files would fill the disk, as each now counts for whole blocks of 4 KiB. A nearly full disk is refused as well where the room was to come from larger files of an earlier run: they make room only for the workers that write over them now, so delete them first.
+- Fewer processes than `-pc`, with a message, in more cases: on macOS, under the memory limit of a container or a batch job, with test files on a tmpfs, and with very many processes, which now count for 8 MiB each beside their test data (24 MiB on macOS). The JSON's `process_count` of a result says how many ran, as before. A `read` that runs fewer processes reads (with `--verify`: checks) only their files, and can still exit 0. The 15-second warning can come in these cases too.
+- Where the hard limit on open files is 1024 as well (`ulimit -n 1024` sets both), about 330 processes fit, where about 500 did: each takes 3 of them, not 2. Give a higher one there.
 - `-S` prints errors to stderr: why a run exits 1, or is short of memory. With `-S -nl` 3.73.0 said nothing.
 - New lines in the output: the filesystem of each `-d` (on Linux), and whether iotest made the directory, which shows a share that is not mounted; a warning, also in the report, where the files stay in memory (tmpfs, an overlay mounted `volatile`); a warning when the filesystem has too few inodes.
 - The rows of the CSV follow the workers' numbers, not the order in which the workers were done.
@@ -218,9 +219,10 @@ The options, test files, CSV columns, JSON fields and timeline are unchanged. Wh
 
 What else changes:
 - `simultaneous` lays out files for its readers alone: half the time and space of that pass.
-- Where workers died (exit 1), the call bandwidth and IOPS are those of the workers that came back. They were too high, twice with half of them dead.
+- Where workers died (exit 1), the call bandwidth, call IOPS and `IO time %` are those of the workers that came back. With half of them dead the first two were twice too high, and `IO time %` half of what it was.
+- `Generation speed` reads higher than 3.73.0's on the same machine (about 1.5 times without numpy): test data is made faster. Do not compare the two.
 - On Linux 4.7 to 4.15 the last part of a file, if it does not fill 4 KiB, was read from memory: all of a smaller file. Now it leaves the page cache like the rest.
-- Runs that failed and now go well: about 500 processes and more with the usual `ulimit -n` of 1024; text that stdout cannot show, which is printed escaped (from Python 3.7); a machine with no thread left, where the run hung. There is no `Manager` process any more.
+- Runs that failed and now go well: about 500 processes and more with the usual soft `ulimit -n` of 1024 and a higher hard one; text that stdout cannot show, which is printed escaped (from Python 3.7); a machine with no thread left, where the run hung. There is no `Manager` process any more.
 - For code that imports iotest: `worker()`, `layout_worker()` and `benchmarkGenSpeed()` return their results and take no lists for them. `main()` and `run_iotest()` take and return the same.
 
 ## Upgrading to 3.73.0 from 3.72.0

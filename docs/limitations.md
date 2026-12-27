@@ -11,6 +11,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On Python 3.6 a `-d` whose name is not valid text ends the run in a traceback
 - Kind: deferred
-- What the operator sees: in a UTF-8 locale, a traceback and exit 1, for several modes only after the passes, with result files missing. From Python 3.7 the name is printed escaped.
+- What the operator sees: in a UTF-8 locale and without `-S`, a traceback and exit 1 before any test file is written. From Python 3.7 the name is printed escaped.
 - Why: Python 3.6 cannot change how its stdout treats such text, and another stdout put in its place closes the first one's stream when it goes.
 - Revisit when: the next version, unless it becomes a known limitation.
+
+### On ZFS the memory check counts the memory that ZFS keeps as a cache (the ARC) as used
+- Kind: deferred
+- What the operator sees: where the ARC fills most of the memory, fewer processes than `-pc`, with a message, or the 15-second warning, though they would fit. 3.73.0 does the same. Way out: a smaller ARC for the time of the run (`zfs_arc_max`).
+- Why: Linux's MemAvailable leaves the ARC out, and how fast it shrinks under many workers has not been measured.
+- Revisit when: the next version: count `size` minus `c_min` of `/proc/spl/kstat/zfs/arcstats`, once it was tried on a machine with a full ARC.
