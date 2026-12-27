@@ -173,7 +173,7 @@ options:
                         Directory to put the log files in (default:/var/log/)
   -q, --quiet           Kept for compatibility: quiet is the default. Use -v for per-file output
   -v, --verbose         Verbose output
-  -S, --stealth         Suppress verbose output and verbose log file
+  -S, --stealth         Suppress verbose output and verbose log file; errors go to stderr
   -nl, --no_log         Do not write log files
   -nr, --no_report      Do not write report files
   -tl, --timeline       Also write <report name>_ops.csv, the start time, duration and error of every operation, even
@@ -210,7 +210,7 @@ options:
 
 The options, test files, CSV columns, JSON fields and timeline are unchanged. What a script can notice:
 - Exit 1 before anything is written: when not even one process fits into the memory (`simultaneous`: two), where 3.73.0 warned, waited 15 seconds and went on; and when very many small files would fill the disk, as each now counts for whole blocks of 4 KiB.
-- Fewer processes than `-pc`, with a message, in more cases: on macOS, under the memory limit of a container or a batch job, with test files on a tmpfs, and with very many processes, which now count for 8 MiB each beside their test data (24 MiB where Python does not fork them). The JSON's `process_count` of a result says how many ran, as before.
+- Fewer processes than `-pc`, with a message, in more cases: on macOS, under the memory limit of a container or a batch job, with test files on a tmpfs, and with very many processes, which now count for 8 MiB each beside their test data (24 MiB on macOS). The JSON's `process_count` of a result says how many ran, as before.
 - `-S` prints errors to stderr: why a run exits 1, or is short of memory. With `-S -nl` 3.73.0 said nothing.
 - New lines in the output: the filesystem of each `-d` (on Linux), and whether iotest made the directory, which shows a share that is not mounted; a warning, also in the report, where the files stay in memory (tmpfs, an overlay mounted `volatile`); a warning when the filesystem has too few inodes.
 - The rows of the CSV follow the workers' numbers, not the order in which the workers were done.

@@ -1587,11 +1587,11 @@ TIMELINE_BYTES_PER_OP = {'write': 50, 'read': 50, 'index': 50, 'simultaneous': 5
 	'random': 50, 'meta': 40}
 
 def worker_memory():
-	# what a worker takes beside its test data. Forked, it shares most of its memory with this process; started any other
-	# way (macOS, Windows, Python 3.14) it is a Python of its own. What a container's memory grew by, a worker, with 36 and
-	# 100 of them (Python 3.12 with numpy, and 3.14; 2026-12-27): 3.1 to 3.4 MiB, or 14 to 20.5 MiB; and it takes up to 3.5
-	# MiB to generate its data (GEN_CHUNK)
-	return (8 if multiprocessing.get_start_method() == 'fork' else 24) * 2**20
+	# what a worker takes beside its test data. Forked from this process, or from Python's fork server, which has loaded
+	# iotest too, it shares most of its memory; spawned (macOS, Windows) it is a Python of its own. What a container's memory
+	# grew by, a worker, with 36 and 100 of them (Python 3.12 with numpy, and 3.14; 2026-12-27): 3.1 to 5.1 MiB, or 14 to
+	# 20.5 MiB; and it takes up to 3.5 MiB to generate its data (GEN_CHUNK)
+	return (24 if multiprocessing.get_start_method() == 'spawn' else 8) * 2**20
 
 # the data buffers are counted a fifth larger than they are, so that a run which just fits leaves the others some memory
 MEMORY_MARGIN = 1.2
@@ -2014,15 +2014,20 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	global largest_worker_run
 	modes, directories, process_count = options.modes, options.directories, options.process_count
 	file_size, file_count = int(options.file_size), options.file_count
+	new = {directory for directory in directories if not os.path.isdir(directory)}
+	for directory in directories:
+		os.makedirs(directory, exist_ok=True)
+		# autofs mounts what belongs there when somebody looks into it
+		os.path.exists(os.path.join(directory, '.'))
 	mountinfo = read_mountinfo()
 	for directory in directories:
-		made = not os.path.isdir(directory)
-		os.makedirs(directory, exist_ok=True)
 		mount = find_mount(os.path.realpath(directory), mountinfo)
 		# a share that is not mounted shows here: its directory is on the disk below, or was not there at all
-		where = f" is on {mount.point} ({mount.fstype}, {mount.source})" if mount else ''
-		if made or where:
-			tl.teeprint(directory + where + (' and' if made and where else '') + (' was not there: iotest has made it' if made else ''))
+		where = [f"is on {mount.point} ({mount.fstype}, {mount.source})"] if mount else []
+		if directory in new:
+			where.append("was not there: iotest has made it")
+		if where:
+			tl.teeprint(f"{directory} {' and '.join(where)}")
 	notes = [], []
 	if modes != ['benchmark']:
 		notes[0].extend(filter(None, (memory_warning(d, mountinfo) for d in directories)))
@@ -2609,7 +2614,7 @@ def climain():
  SIMULTANEOUS / S: layout write pass for read files, then concurrent write+read on separate files; cleans up afterward.""",choices=['read', 'write','random','index','meta','m','benchmark','comprehensive','simultaneous','r','w','rw','wr','i','rwi','wri','c','b','s'], default="w")
 	parser.add_argument("-q","--quiet", action="store_true", help="Kept for compatibility: quiet is the default. Use -v for per-file output",default=True)
 	parser.add_argument("-v","--verbose", action="store_true", help="Verbose output",default=False)
-	parser.add_argument("-S",'--stealth', action="store_true", help="Suppress verbose output and verbose log file",default=False)
+	parser.add_argument("-S",'--stealth', action="store_true", help="Suppress verbose output and verbose log file; errors go to stderr",default=False)
 	parser.add_argument('-nl',"--no_log", action="store_true", help="Do not write log files",default=False)
 	parser.add_argument('-nr',"--no_report", action="store_true", help="Do not write report files",default=False)
 	parser.add_argument('-tl',"--timeline", action="store_true", help="Also write <report name>_ops.csv, the start time, duration and error of every operation, even with -nr or -S. Costs up to about %d bytes of memory per operation" % max(TIMELINE_BYTES_PER_OP.values()),default=False)
