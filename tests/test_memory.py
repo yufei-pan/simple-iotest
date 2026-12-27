@@ -540,7 +540,7 @@ def spy_passes(iotest_mod, spy_processes):
 
     def spy(target, args):
         if target in (iotest_mod.worker, iotest_mod.layout_worker):
-            what, counter = (args[4], args[5]) if target is iotest_mod.worker else ("layout", args[4])
+            what, counter = (args[3], args[4]) if target is iotest_mod.worker else ("layout", args[4])
             if not seen or seen[-1][0] != what or counter in seen[-1][1]:
                 seen.append((what, []))
             seen[-1][1].append(counter)

@@ -222,6 +222,67 @@ def test_cli_names_ts_when_it_worked_out_one_process(tmp_path):
     assert not work.exists()
 
 
+@pytest.mark.parametrize("args,says", [
+    # 16 MiB a process and a file that no disk has room for: nothing is started
+    (["-fs", "900t", "-bs", "1m", "write"], "Not enough free space for "),
+    (["-fs", "1k", "-j", "{tmp}/missing/out.json", "write"], "Could not write {tmp}/missing/out.json: "),
+    (["-fs", "1k", "-wtpt", "900t", "write"], "No attempt reached the target throughput, with process_count=2 at most."),
+    (["-fs", "1k", "-d", "{tmp}/blocked", "write"], "Failed write ops: 1 of 2, first error: "),
+    (["-fs", "1k", "-d", "{tmp}/blocked", "read"], "Layout pass could not write 1 read files, first error: "),
+])
+def test_a_stealth_run_that_exits_1_says_why_on_stderr(tmp_path, args, says):
+    # with -nl there is no log either: 3.73.0 exited 1 without a word
+    (tmp_path / "blocked" / "0000" / "temp_1.bin").mkdir(parents=True)
+    args = [arg.format(tmp=tmp_path) for arg in args]
+    if "-d" not in args:
+        args = ["-d", str(tmp_path / "w"), *args]
+    proc = run_iotest(["-S", "-nl", "-fc", "1", "-pc", "2", "-bt", "1", *args])
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert says.format(tmp=tmp_path) in proc.stderr
+    # the workers' progress digits alone
+    assert proc.stdout.strip("\r\n0123456789") == ""
+
+
+def test_a_stealth_run_that_goes_well_says_nothing(tmp_path):
+    proc = run_iotest(["-S", "-nl", "-fs", "1k", "-fc", "1", "-pc", "2", "-bt", "1", "-d", str(tmp_path / "w"), "write", "read"])
+    assert (proc.returncode, proc.stderr) == (0, "")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ulimit")
+def test_a_run_raises_the_limit_on_open_files_as_far_as_it_needs(tmp_path):
+    # 24 workers take 72 in the main process. With 3.73.0 about 500 workers reached the usual 1024
+    import resource
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    code = ("import resource, sys, iotest; sys.argv = ['iotest'] + %r; iotest.climain(); "
+            "print('limits', *resource.getrlimit(resource.RLIMIT_NOFILE))" % (
+                ["-fs", "1k", "-fc", "1", "-pc", "24", "-bt", "1", "-nl", "-nr", "-z", "-d", str(tmp_path / "w"), "write"],))
+    proc = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                          check=False, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, hard)))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"limits {3 * 24 + 64} {hard}" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ulimit")
+@pytest.mark.parametrize("soft,hard,raised_to", [
+    (1024, 4096, 1564), (1024, 1200, 1200), (1024, 1024, None), (4096, 4096, None),
+    # macOS: no hard limit, and "unlimited" is not a soft one it takes
+    (256, -1, 1564), (-1, -1, None)])
+def test_the_limit_on_open_files_goes_up_as_far_as_the_hard_one_lets_it(monkeypatch, soft, hard, raised_to):
+    import resource
+    asked = []
+
+    def refused(which, limits):
+        asked.append(limits)
+        raise ValueError("not allowed to raise maximum limit")
+
+    monkeypatch.setattr(resource, "RLIM_INFINITY", -1)
+    monkeypatch.setattr(resource, "getrlimit", lambda which: (soft, hard))
+    monkeypatch.setattr(resource, "setrlimit", refused)
+    # a system that refuses it is no error
+    iotest.allow_open_files(500)
+    assert [limits for limits in asked if limits[0] != soft] == ([] if raised_to is None else [(raised_to, hard)])
+
+
 def test_cli_accepts_fractional_anomaly_threshold(tmp_path):
     work = tmp_path / "w"
     proc = run_iotest(["-fs", "1k", "-fc", "1", "-pc", "1", "-d", str(work), "-nl", "-nr", "-z", "-bt", "1",

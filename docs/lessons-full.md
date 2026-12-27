@@ -59,3 +59,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: each cure of 3.73.0 for the manager was a rule more: a longer queue before Python 3.11, its folder made and removed by the main process, its own handling of a parent that dies. On a machine with no thread left the run still hung, as the manager answers each worker in a thread; and on Python 3.6 and 3.7 it stayed for good when the main process was killed.
 - Original design was wrong because: a shared list was the shortest way to write "every worker adds its result", and it hid a server: a process, a socket, a protocol and a thread for each client. With 500 workers that was 380 threads and 0.9 seconds more a run.
 - Lesson: hand a result over directly, one channel for each that makes one; a helper between them brings its own ways to fail, and its own end.
+
+## 2026-12-27 iotest 3.74.0: asked to be quiet, a program still says why it failed
+- Changed: with `-S` errors are printed to stderr: no free space, too little memory, failed operations with the first error, a result file that cannot be written, a target that no attempt reached. They still go to the log. Standard output is as before.
+- Why we had to change: `iotest -S -nl` exited 1 without a word, on the console or in a log, and from a job script nobody could tell a full disk from a mistyped path.
+- Original design was wrong because: `-S` was meant for the reports and progress of runs that go well, and was built as "print nothing"; the log was to hold the rest, and another option turns the log off.
+- Lesson: decide for errors apart from everything else where they go, and let no combination of options close every way out.

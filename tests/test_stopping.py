@@ -561,7 +561,7 @@ def test_a_tuned_runs_clean_up_covers_its_meta_passes(iotest_mod, work_dir, rec_
     real = iotest_mod.run_processes
 
     def stopped(processes):
-        creates = processes[0]._args[4:5] == ("meta_create",)
+        creates = processes[0]._args[3:4] == ("meta_create",)
         real(processes)
         if creates:
             raise KeyboardInterrupt

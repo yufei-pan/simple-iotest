@@ -34,6 +34,11 @@ try:
 except ImportError:
 	# Windows has no fcntl
 	fcntl = None
+try:
+	import resource
+except ImportError:
+	# nor this
+	resource = None
 
 numpy_available = False
 try:
@@ -52,6 +57,12 @@ __version__ = version
 # the levels iotest prints at; any other prints plain
 LEVEL_COLORS = {'warning': '\033[93m', 'error': '\033[93m', 'critical': '\033[91m'}
 COLOR_END = '\033[0m'
+
+def show_any_text():
+	# what stdout's encoding cannot show (a -d whose name is not valid text; anything but ASCII under some locales) is
+	# printed as an escape, as Python does on stderr: it is no reason to end a run. Python 3.6 cannot do that
+	if hasattr(sys.stdout, 'reconfigure'):
+		sys.stdout.reconfigure(errors='backslashreplace')
 
 def printWithColor(msg, level = 'info'):
 	color = LEVEL_COLORS.get(level)
@@ -138,6 +149,7 @@ class Process(multiprocessing.Process):
 
 	def run(self):
 		end_with_parent()
+		show_any_text()
 		self.reader.close()
 		self.writer.send(self._target(*self._args))
 
@@ -145,17 +157,33 @@ class Process(multiprocessing.Process):
 		# in the main process: waits until the worker has ended, with its result, or None when it was killed or failed. A
 		# second at a time: on Windows Ctrl+C does not wake a wait without an end, and elsewhere a signal that another thread
 		# of this process takes does not
-		while self.is_alive() and not self.reader.poll(1):
-			pass
 		try:
+			while self.is_alive() and not self.reader.poll(1):
+				pass
 			if self.reader.poll():
 				self.result = self.reader.recv()
 		except (EOFError, OSError):
-			# it has ended without a result, or in the middle of one
+			# it has ended without a result, or in the middle of one (Windows says so when it is asked, not when it is read)
 			pass
 		self.reader.close()
 		while self.is_alive():
 			self.join(1)
+
+def allow_open_files(process_count):
+	# raises the soft limit on open files (ulimit -n: 1024 on most hosts, 256 on macOS) as far as this many workers need and
+	# the hard one lets it: three for each here (its pipe, and two of multiprocessing's own), and a few for everything else,
+	# also in a forked worker, which has copies of all of them. Not further: macOS refuses "unlimited"
+	if resource is None:
+		return
+	needed = 3 * process_count + 64
+	soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+	if soft == resource.RLIM_INFINITY or soft >= needed:
+		return
+	try:
+		resource.setrlimit(resource.RLIMIT_NOFILE, (needed if hard == resource.RLIM_INFINITY else min(needed, hard), hard))
+	except (OSError, ValueError):
+		# macOS allows no more than its kern.maxfilesperproc. Too many open files name themselves
+		pass
 
 def end_processes(processes):
 	# by SIGKILL, which no process can miss: Python drops a SIGTERM that a process gets right after it was forked
@@ -1694,6 +1722,18 @@ def dedup_warning(directory, mountinfo_lines):
 	return (f"Warning! {directory} {reason}. Each worker writes identical files, "
 		"so results may be optimistic. Use -u/--unique_files to make every file unique.")
 
+def memory_warning(directory, mountinfo_lines):
+	# for every pass: what is written there does not reach a disk
+	mount = find_mount(os.path.realpath(directory), mountinfo_lines)
+	if mount and mount.fstype in MEMORY_FILESYSTEMS:
+		reason = f"is on {mount.fstype}, which keeps its files in memory"
+	elif mount and mount.fstype == 'overlay' and not {'volatile', 'fsync=volatile'}.isdisjoint(mount.options):
+		# the root of some containers
+		reason = "is on an overlay mounted volatile, where fsync does nothing"
+	else:
+		return None
+	return f"Warning! {directory} {reason}: the figures are those of memory. To measure the disks, give a directory on them (-d)."
+
 def cache_warning(directory, mountinfo_lines):
 	# for passes that read: a cache that iotest cannot drop
 	mount = find_mount(os.path.realpath(directory), mountinfo_lines)
@@ -1946,6 +1986,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		os.makedirs(directory, exist_ok=True)
 	mountinfo = read_mountinfo()
 	notes = [], []
+	if modes != ['benchmark']:
+		notes[0].extend(filter(None, (memory_warning(d, mountinfo) for d in directories)))
 	# index and benchmark write no file data, so dedup cannot skew them
 	if not options.unique and any(mode not in ('index', 'benchmark', 'meta') for mode in modes):
 		notes[0].extend(filter(None, (dedup_warning(d, mountinfo) for d in directories)))
@@ -2006,6 +2048,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teelog(f"Exit now (press Ctrl+C) or iotest will continue anyway in {MEMORY_WARNING_PAUSE} seconds...",level='critical')
 		time.sleep(MEMORY_WARNING_PAUSE)
 		tl.teelog("Warning! Continuing anyway... ",level='warning')
+	allow_open_files(process_count)
 	# not before the pause: a run that is stopped there has written nothing, and the files are an earlier run's
 	largest_worker_run = process_count if any(mode in WORKER_FILE_MODES for mode in modes) else 0
 	return process_count, notes
@@ -2089,7 +2132,7 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 			generator = 'random.getrandbits'
 		# workers generate only the buffer they hold
 		buffer_kind = 'chunk pools' if block_size else 'files'
-		tl.teeprint(f"Benchmarking file generation performance... using {gen_benchmark_workers}x {generator} with {format_bytes(buffer_size)}B {buffer_kind} * {file_count if file_count else '∞'} for {options.benchmark_time}s")
+		tl.teeprint(f"Benchmarking file generation performance... using {gen_benchmark_workers}x {generator} with {format_bytes(buffer_size)}B {buffer_kind} * {file_count or 'unlimited'} for {options.benchmark_time}s")
 		processes = [Process(target=benchmarkGenSpeed, args=(buffer_size, file_count, zeros, options.benchmark_time))
 			for _ in range(gen_benchmark_workers)]
 		genStartTime = time.perf_counter()
@@ -2218,6 +2261,9 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 		planned_ops = record['planned_ops']
 		op_count = stats['ops'] + stats['failed'] if planned_ops is None else planned_ops
 		failed_note = f", {stats['failed']} of {op_count} ops failed" if failed else ''
+		if failed and options.stealth and planned_ops is None:
+			# -S does not show the report (a failed layout pass has said so already)
+			tl.teeerror(f"Failed {mode} ops: {stats['failed']} of {op_count}, first error: {stats['first_error']}")
 		storage_notes = notes[0] + (notes[1] if 'read' in mode else [])
 		report.extend(format_key_report(mode, stats, record['late'], record['estimated'], zeros, storage_notes, planned_ops))
 		if not record['times']:
@@ -2544,6 +2590,7 @@ def climain():
 		help="Start the first timed pass at this time, in seconds since the Unix epoch (e.g. $(date -d '+1 min' +%%s)), so several hosts start together. Clocks must be in sync")
 	parser.add_argument("-V","--version", action="version", version=f"%(prog)s {version} @ {COMMIT_DATE} with teeLogger {Tee_Logger.version} {' and numpy ' if numpy_available else ''} by pan@zopyr.us")
 	args = parser.parse_args()
+	show_any_text()
 	# if we are on windows, set the log directory to the current directory
 	if os.name == 'nt':
 		args.log_directory = os.getcwd()
@@ -2555,6 +2602,13 @@ def climain():
 	if args.no_log:
 		args.log_directory = '/dev/null'
 	tl = Tee_Logger.teeLogger(systemLogFileDir=args.log_directory,programName='iotest',compressLogAfterMonths=1,deleteLogAfterYears=3,suppressPrintout=args.stealth,noLog=args.no_log,in_place_compression=True)
+	if args.stealth:
+		# the errors are what says why a run exits 1: they go to stderr, beside the log
+		log_error = tl.teeerror
+		def teeerror(msg):
+			log_error(msg)
+			print(msg, file=sys.stderr)
+		tl.teeerror = teeerror
 	logged_args = dict(vars(args))
 	if args.message_end_point_address:
 		logged_args['message_end_point_address'] = address_host(args.message_end_point_address)
