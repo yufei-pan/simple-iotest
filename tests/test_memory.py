@@ -639,7 +639,8 @@ def test_scan_worker_files(iotest_mod, work_dir, run_files):
         f.write(b"x" * 30)
     # a directory where a file belongs holds no bytes and is not the file
     os.makedirs(iotest_mod.worker_file_path(dirs[1], "0003", 0, 2))
-    assert iotest_mod.scan_worker_files(dirs, 4, 2, 100) == [(200, 0), (100, 1), (130, 1), (0, 2)]
+    assert iotest_mod.scan_worker_files(dirs, 4, 2, 100) == [
+        (2 * 4096, 0, 0), (4096, 1, 1), (2 * 4096, 1, 0), (0, 2, 2)]
 
 
 def test_every_mode_has_its_buffer_count(iotest_mod):

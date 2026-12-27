@@ -39,7 +39,7 @@ Default mode is **write** (`w`) when no mode is specified.
 - `-ts, --total_size`: Total size target. The first of `-fc`, `-fs` and `-pc` that is omitted is calculated to fit this total; when 1 of it is already too much, it is 1 and the next omitted one is calculated too. When all three are given `-ts` is ignored, and when those given cannot fit the total the run says what it takes, each with a warning.  
 - `-wtpt, --write_target_throughput`: Target sync write throughput (e.g. `500m`, `2g`). Tunes the first write pass: starting from `-pc` (never more), it lowers the process count, and ends on the first setting within 10% above the target, or else on the fewest processes that reached it.  
 - `-rtpt, --read_target_throughput`: Target sync read throughput; the same for the first read pass. In simultaneous mode it is the writers and readers that are tuned: with one target the other role gets the other processes.  
-- `-d, --directory`: Directory for file operations.  
+- `-d, --directory`: Directory for file operations, made when it is not there. The output says so, and on Linux names the filesystem that it is on.  
 - `-ld, --log_directory`: Directory for the log files (default: `/var/log/`).  
 - `-q, --quiet`: Kept for compatibility: quiet is the default.  
 - `-v, --verbose`: Prints per-file output.  
@@ -47,7 +47,7 @@ Default mode is **write** (`w`) when no mode is specified.
 - `-z, --zeros`: Uses zero-filled data instead of random.  
 - `-u, --unique_files`: Stamps every 512-byte block with (file, block, worker) so no two blocks of the run are identical, even with `-z`. By default each worker writes the same buffer to all its files, which storage with deduplication (ZFS `dedup=on`, NetApp, Pure, VAST, ...) can store once and report as optimistic. iotest warns when a target directory is on ZFS with dedup enabled or on NFS/SMB. Stamping adds a few ms per 30 MiB file to sync times.  
 - `--verify`: Makes every test file self-checking, for storage acceptance tests. Each file ends with the 4-byte CRC-32 (little-endian, as `zlib.crc32` computes it) of the bytes before it, and every read (`read`, `random`, `comprehensive` and the `simultaneous` readers) checks it, in this run or any later one. A mismatch fails that read with `verify failed: <path>: CRC-32 mismatch (stored 0x…, computed 0x…)`, so it counts in the failed ops and iotest exits 1. In a `read` pass that comes first, so does a file that is missing or of another size: `iotest --verify ... read` checks what an earlier run with the same `-d`, `-fs`, `-fc` and `-pc` wrote, and writes no test file. It detects bit flips and torn or misplaced writes (`--verify` implies `-u`, so a block in the wrong place changes the CRC), but not a lost write that left an older, intact file of the same name. Files written without `--verify` fail the check. Needs a file size of at least 28 bytes (exit 2 otherwise). It costs one CRC-32 pass over every byte written and read (about 8 GiB/s per core): without `-bs` it runs outside the op time, so only the sync figures include it; with `-bs` it runs inside it.  
-- `-cl, --cleanup`: Deletes the test files when the run ends, also when it fails or is [stopped](#stopping-a-run). By default they are kept so a later `read` run can reuse them (the default settings leave about 53 GiB). Before writing, iotest checks free space per filesystem and refuses to start (exit 1) if the run would not fit.  
+- `-cl, --cleanup`: Deletes the test files when the run ends, also when it fails or is [stopped](#stopping-a-run). By default they are kept so a later `read` run can reuse them (the default settings leave about 53 GiB). Before writing, iotest checks free space per filesystem and refuses to start (exit 1) if the run would not fit; when the filesystem has too few inodes, it warns.  
 - `-nl, --no_log`: Disables log file creation.  
 - `-addr, --message_end_point_address`: Posts a short report of each result to this URL, as Discord-style JSON (`{"content": "..."}`) with a `POST`. A failure to post is logged and does not change the exit code. The log and the messages name only the URL's host and port.  
 - `--threshold_to_report_anomaly`: Adds a warning to the report when a mode's 99th-percentile latency is more than this many times its 1st-percentile latency (default: 0, off).  
@@ -65,7 +65,7 @@ Default mode is **write** (`w`) when no mode is specified.
 - `random`: Random read/write steps, after the same layout pass as `read`. Reads and writes are reported separately, as `random_write` and `random_read` (and as separate CSV columns); both use the whole pass's wall time for the sync figures.  
 - `comprehensive` / `c`: write → move → stat → read per file. Each section ends with a note that its sync figures are estimates: the pass time is split across write/move/stat/read by their share of op time.  
 - `rw` / `wr`: Run write, then read sequentially in batch mode.  
-- `simultaneous` / `s`: Writes the files to read in a layout pass, as `read` does, then runs half the workers writing and half reading concurrently on separate files. Each role's sync figures are over its own time. Removes all temp files when done. It needs at least 2 processes, a writer and a reader: `-pc 1` exits 2, and the memory check keeps 2.  
+- `simultaneous` / `s`: Writes the readers' files in a layout pass, as `read` does, then runs half the workers writing and half reading concurrently on separate files. Each role's sync figures are over its own time. Removes all temp files when done. It needs at least 2 processes, a writer and a reader: `-pc 1` exits 2, and the memory check keeps 2.  
 - `rwi` / `wri`: Run write, then read, then index sequentially in batch mode.
 
 Example:
@@ -208,17 +208,20 @@ options:
 
 ## Upgrading to 3.74.0 from 3.73.0
 
-The options, test files, CSV columns, JSON fields and timeline are unchanged. What behaves differently:
-- A run that needs more memory than there is starts fewer processes, with a message, in more cases: on macOS, under the memory limit of a container or a batch job, with test files on a tmpfs, and with many small processes (each counts for 8 MiB beside its test data, or 24 MiB where Python does not fork). The JSON's `process_count` of a result is what ran, as before.
-- When not even one process fits (two for `simultaneous`), iotest exits 1 and writes nothing. 3.73.0 warned, waited 15 seconds and went on.
-- Throughput tuning checks memory and space once, before its first attempt, and shows its warnings there.
-- `-S` prints errors to stderr: why a run exits 1, and also that a run is short of memory. With `-S -nl` 3.73.0 said nothing.
-- Where the test files are in memory (tmpfs, an overlay mounted `volatile`), a warning and each section of the report say that the figures are those of memory.
-- Text that stdout cannot show no longer ends a run: it is printed escaped (`\udcff`), from Python 3.7.
-- About 500 processes and more no longer need a higher `ulimit -n`: iotest raises its own limit.
+The options, test files, CSV columns, JSON fields and timeline are unchanged. What a script can notice:
+- Exit 1 before anything is written: when not even one process fits into the memory (`simultaneous`: two), where 3.73.0 warned, waited 15 seconds and went on; and when very many small files would fill the disk, as each now counts for whole blocks of 4 KiB.
+- Fewer processes than `-pc`, with a message, in more cases: on macOS, under the memory limit of a container or a batch job, with test files on a tmpfs, and with very many processes, which now count for 8 MiB each beside their test data (24 MiB where Python does not fork them). The JSON's `process_count` of a result says how many ran, as before.
+- `-S` prints errors to stderr: why a run exits 1, or is short of memory. With `-S -nl` 3.73.0 said nothing.
+- New lines in the output: the filesystem of each `-d` (on Linux), and whether iotest made the directory, which shows a share that is not mounted; a warning, also in the report, where the files stay in memory (tmpfs, an overlay mounted `volatile`); a warning when the filesystem has too few inodes.
 - The rows of the CSV follow the workers' numbers, not the order in which the workers were done.
-- iotest has no `Manager` process any more: a run also ends on a machine with no thread left, where it used to hang.
-- For code that imports iotest: `worker()`, `layout_worker()` and `benchmarkGenSpeed()` return their results and take no lists for them. `main()` and `run_iotest()` take and return the same as before.
+- Throughput tuning checks memory and space and shows its warnings once, before its first attempt.
+
+What else changes:
+- `simultaneous` lays out files for its readers alone: half the time and space of that pass.
+- Where workers died (exit 1), the call bandwidth and IOPS are those of the workers that came back. They were too high, twice with half of them dead.
+- On Linux 4.7 to 4.15 the last part of a file, if it does not fill 4 KiB, was read from memory: all of a smaller file. Now it leaves the page cache like the rest.
+- Runs that failed and now go well: about 500 processes and more with the usual `ulimit -n` of 1024; text that stdout cannot show, which is printed escaped (from Python 3.7); a machine with no thread left, where the run hung. There is no `Manager` process any more.
+- For code that imports iotest: `worker()`, `layout_worker()` and `benchmarkGenSpeed()` return their results and take no lists for them. `main()` and `run_iotest()` take and return the same.
 
 ## Upgrading to 3.73.0 from 3.72.0
 

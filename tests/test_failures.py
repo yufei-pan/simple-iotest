@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import signal
@@ -165,6 +166,33 @@ def test_worker_that_dies_counts_its_ops_as_failed(run_main, work_dir, webhook):
     assert result["totalTime"] == {}
     (request,) = received()
     assert "all 3 ops failed" in request["json"]["content"]
+
+
+@pytest.mark.parametrize("modes,key", [(["write"], "write"), (["comprehensive"], "write"),
+    # Windows opens no folder for a worker that only reads: each of its reads fails, and it comes back
+    pytest.param(["simultaneous"], "read", marks=pytest.mark.skipif(sys.platform == "win32", reason="the worker does not die"))])
+def test_the_call_figures_are_those_of_the_workers_that_came_back(run_main, work_dir, tmp_path, modes, key):
+    # one of the two that write (or read) dies: 3.73.0 divided the other's time by both, for twice its speed
+    simultaneous = modes == ["simultaneous"]
+    path = tmp_path / "out.json"
+    if simultaneous:
+        # worker 0001 finds its layout, and then a file where its folder was
+        first = run_main(modes, process_count=4, file_count=3, simultaneous_run_id="t", simultaneous_skip_cleanup=True)
+        assert first["failedOps"]["read"] == []
+        tree = work_dir / ".iotest_simul_t"
+        (tree / "worker_0001").rename(tree / "away")
+        (tree / "worker_0001").write_text("")
+    else:
+        (work_dir / "0001").write_text("")
+    result = run_main(modes, process_count=4 if simultaneous else 2, file_count=3, json_path=str(path), simultaneous_run_id="t",
+        simultaneous_skip_layout=True)
+    times = result["outResults"][key]
+    assert len(times) == 3 and len(result["failedOps"][key]) == 3
+    entry = json.loads(path.read_text())["results"][key]
+    assert entry["iops_call"] == pytest.approx(3 / sum(times))
+    assert entry["bytes_per_s_call"] == pytest.approx(3 * 1024 / sum(times))
+    # how many ran, as before
+    assert entry["process_count"] == 2
 
 
 def test_dead_comprehensive_worker_fails_every_step(run_main, work_dir):

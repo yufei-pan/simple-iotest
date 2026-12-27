@@ -59,6 +59,16 @@ def test_simultaneous_after_batch_write_uses_role_worker_counts(run_main, iotest
     assert iotest_mod.measure_role_bandwidth(result, "write_2") == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("process_count,write_count,readers", [(4, None, 2), (5, None, 3), (4, 3, 1)])
+def test_the_layout_writes_only_what_the_readers_read(run_main, iotest_mod, work_dir, process_count, write_count, readers):
+    # 3.73.0 laid out files for the writers too: half the time and the space for nothing
+    result = run_main(["simultaneous"], process_count=process_count, file_count=2, simultaneous_write_count=write_count,
+        simultaneous_run_id="t", simultaneous_skip_cleanup=True)
+    assert iotest_mod.total_failed_ops(result) == 0
+    laid_out = sorted(p.relative_to(work_dir / ".iotest_simul_t").as_posix() for p in Path(work_dir).rglob("read_*.bin"))
+    assert laid_out == [f"worker_{counter:04d}/read_{i}.bin" for counter in range(readers) for i in (1, 2)]
+
+
 def test_simultaneous_requires_pc_ge_2(run_main, work_dir):
     # before any pass runs: the write pass ahead of it writes nothing
     with pytest.raises(ValueError, match="process_count >= 2"):
@@ -97,7 +107,7 @@ def block_layout(iotest_mod, work_dir, run_id, counters, name="read_1.bin"):
 
 def test_layout_write_failure_skips_the_timed_pass_and_is_reported(iotest_mod, run_main, work_dir, rec_tl):
     block_layout(iotest_mod, work_dir, "lf", range(2))
-    result = run_main(["simultaneous"], process_count=2, tl=rec_tl, simultaneous_run_id="lf")
+    result = run_main(["simultaneous"], process_count=4, tl=rec_tl, simultaneous_run_id="lf")
     assert "layout_errors" not in result
     assert any("Layout pass could not write 2 read files" in line for line in rec_tl.printed)
     assert not any("writers +" in line for line in rec_tl.printed)
@@ -113,7 +123,7 @@ def test_layout_write_failure_skips_the_timed_pass_and_is_reported(iotest_mod, r
 def test_a_failed_layout_counts_even_when_a_later_one_succeeds(iotest_mod, run_main, work_dir, rec_tl):
     # the blockers go with the first pass's tree, so only its layout fails; the run must still exit 1
     block_layout(iotest_mod, work_dir, "lf", range(2))
-    result = run_main(["simultaneous", "simultaneous"], process_count=2, tl=rec_tl, simultaneous_run_id="lf")
+    result = run_main(["simultaneous", "simultaneous"], process_count=4, tl=rec_tl, simultaneous_run_id="lf")
     assert set(result["outResults"]) == {"layout", "write", "read"}
     assert len(result["failedOps"]["layout"]) == 2
     assert iotest_mod.total_failed_ops(result) == 2
@@ -122,18 +132,18 @@ def test_a_failed_layout_counts_even_when_a_later_one_succeeds(iotest_mod, run_m
 def test_a_failed_layout_has_no_total_time(iotest_mod, run_main, work_dir, rec_tl):
     # layout writes are not timed, so the layout key stays out of totalTime; the passes that did run keep theirs
     block_layout(iotest_mod, work_dir, "lf", range(2))
-    result = run_main(["simultaneous", "simultaneous"], process_count=2, tl=rec_tl, simultaneous_run_id="lf")
+    result = run_main(["simultaneous", "simultaneous"], process_count=4, tl=rec_tl, simultaneous_run_id="lf")
     assert set(result["outResults"]) == {"layout", "write", "read"}
     assert set(result["totalTime"]) == {"write", "read"}
     block_layout(iotest_mod, work_dir, "lg", range(2))
-    result = run_main(["simultaneous"], process_count=2, tl=rec_tl, simultaneous_run_id="lg")
+    result = run_main(["simultaneous"], process_count=4, tl=rec_tl, simultaneous_run_id="lg")
     assert result["outResults"] == {"layout": []}
     assert result["totalTime"] == {}
 
 
 def test_failed_layouts_of_several_passes_accumulate(iotest_mod, run_main, work_dir, rec_tl):
     block_layout(iotest_mod, work_dir, "lf", range(2))
-    result = run_main(["simultaneous", "simultaneous"], process_count=2, tl=rec_tl, simultaneous_run_id="lf",
+    result = run_main(["simultaneous", "simultaneous"], process_count=4, tl=rec_tl, simultaneous_run_id="lf",
         simultaneous_skip_cleanup=True)
     assert result["outResults"] == {"layout_1": [], "layout_2": []}
     assert {key: len(errors) for key, errors in result["failedOps"].items()} == {"layout_1": 2, "layout_2": 2}
@@ -145,7 +155,7 @@ def test_a_partly_failed_layout_reports_its_failures_everywhere(iotest_mod, run_
     block_layout(iotest_mod, work_dir, "lf", [0])
     url, received = webhook()
     json_path = tmp_path / "out.json"
-    result = run_main(["simultaneous"], process_count=2, file_count=2, tl=rec_tl, simultaneous_run_id="lf",
+    result = run_main(["simultaneous"], process_count=4, file_count=2, tl=rec_tl, simultaneous_run_id="lf",
         no_report=False, json_path=str(json_path), message_end_point_address=url)
     assert iotest_mod.total_failed_ops(result) == 1
     report = "\n".join(rec_tl.printed)
@@ -180,7 +190,7 @@ def test_a_layout_worker_that_dies_fails_all_its_files_once(iotest_mod, run_main
         return real_write(self, file_name, index, quiet, folder)
 
     monkeypatch.setattr(iotest_mod.FileContent, "write", write)
-    result = run_main(["simultaneous"], process_count=2, file_count=3, tl=rec_tl)
+    result = run_main(["simultaneous"], process_count=4, file_count=3, tl=rec_tl)
     assert result["outResults"] == {"layout": []}
     assert result["failedOps"]["layout"] == ["worker process exited with code 1 before reporting results"] * 3
     assert iotest_mod.total_failed_ops(result) == 3

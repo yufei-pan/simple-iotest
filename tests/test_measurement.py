@@ -32,6 +32,17 @@ def test_fadvise_runs_after_fsync_and_not_before_the_write(iotest_mod, tmp_path,
     assert calls == ["write", "fsync", "fadvise"]
 
 
+def test_the_whole_file_leaves_the_page_cache(iotest_mod, tmp_path, monkeypatch):
+    # asked for by its size, Linux 4.7 to 4.15 keeps a last page that the file does not fill: 0 means up to the end
+    if not hasattr(os, "posix_fadvise"):
+        pytest.skip("no os.posix_fadvise here")
+    asked = []
+    monkeypatch.setattr(iotest_mod.os, "posix_fadvise", lambda fd, *what: asked.append(what))
+    iotest_mod.create_file(str(tmp_path / "f.bin"), b"\x01" * 100, 100, quiet=True)
+    iotest_mod.read_file(str(tmp_path / "f.bin"), 100, quiet=True)
+    assert asked == [(0, 0, os.POSIX_FADV_DONTNEED)] * 2
+
+
 def test_fadvise_is_not_part_of_the_timed_write(iotest_mod, tmp_path, monkeypatch):
     if not hasattr(os, "posix_fadvise"):
         pytest.skip("no os.posix_fadvise here")

@@ -594,10 +594,12 @@ def disable_os_cache(fd):
 	except OSError:
 		pass
 
-def drop_cached_pages(fd, file_size, quiet):
+def drop_cached_pages(fd, quiet):
 	try:
 		if os.name == 'posix':
-			os.posix_fadvise(fd, 0, file_size, os.POSIX_FADV_DONTNEED)
+			# 0: up to the end. Given the size, Linux 4.7 to 4.15 (Ubuntu 18.04, the first SLES 15) keeps the last page when the
+			# file does not fill it, all of a small file
+			os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
 	except (AttributeError, OSError):
 		# AttributeError: macOS is posix but has no posix_fadvise
 		worker_log('Failed to posix_fadvise', level='warning', quiet=quiet)
@@ -659,7 +661,7 @@ def create_file(file_name, file_content, file_size, quiet=False, block_size=None
 			os.fsync(f.fileno())
 			end_write_time = time.perf_counter()
 			# after the sync the pages are clean and can be dropped; before the write the file is empty
-			drop_cached_pages(f.fileno(), file_size, quiet)
+			drop_cached_pages(f.fileno(), quiet)
 			return start_write_time,end_write_time
 	except Exception as e:
 		return failed_op(e, quiet)
@@ -694,7 +696,7 @@ def read_file(file_name, file_size, quiet=False, buffer=None, block_size=None, v
 		trailer = CrcTrailer(file_size) if verify else None
 		with open(file_name, "rb", buffering=0) as f:
 			disable_os_cache(f.fileno())
-			drop_cached_pages(f.fileno(), file_size, quiet)
+			drop_cached_pages(f.fileno(), quiet)
 			chunks = file_chunks(b, file_size, block_size)
 			start_read_time = time.perf_counter()
 			for offset, chunk in chunks:
@@ -1049,19 +1051,25 @@ def worker_dirs(directories, process_count):
 	for counter in range(process_count):
 		yield directories[counter % len(directories)], worker_counter_name(counter)
 
+# what a file's size is rounded up to on the disk, by nearly every filesystem
+DISK_BLOCK = 4096
+
+def on_disk(size):
+	return -(-size // DISK_BLOCK) * DISK_BLOCK
+
 def scan_worker_files(directories, process_count, file_count, file_size):
 	# the plain workers' temp files as the run finds them, one os.stat per file: per worker, in counter order,
-	# (bytes its files hold, how many of them are missing or not file_size bytes). Names do not depend on the
-	# process count, so the first n entries describe a run at n workers
+	# (bytes its files take on the disk, how many of them are missing or not file_size bytes, how many are missing).
+	# Names do not depend on the process count, so the first n entries describe a run at n workers
 	scan = []
 	for directory, counter_name in worker_dirs(directories, process_count):
-		existing = wrong = 0
+		existing = wrong = missing = 0
 		for index in range(file_count):
 			size = existing_size(worker_file_path(directory, counter_name, index, file_count))
-			existing += size
-			if size != file_size:
-				wrong += 1
-		scan.append((existing, wrong))
+			existing += on_disk(size)
+			wrong += size != file_size
+			missing += not size
+		scan.append((existing, wrong, missing))
 	return scan
 
 FREE_SPACE_MARGIN = 0.95
@@ -1073,31 +1081,54 @@ def is_on(directory, fstypes, mountinfo_lines):
 	return mount is not None and mount.fstype in fstypes
 
 def space_needed(modes, file_size, file_count, process_count, directories, writers, readers, mountinfo_lines, scan):
-	# the most bytes that each directory receives during the run. scan: scan_worker_files() of at least process_count
-	# workers, for the modes that keep their files; writers and readers: a simultaneous pass's workers by their roles.
-	# needed assumes a rewrite frees the old file first; cow_extra is what copy-on-write
+	# the most that each directory receives during the run: bytes, and files. scan: scan_worker_files() of at least
+	# process_count workers, for the modes that keep their files; writers and readers: a simultaneous pass's workers by
+	# their roles. needed assumes a rewrite frees the old file first; cow_extra is what copy-on-write
 	# filesystems need on top when a snapshot keeps the old blocks allocated
-	needed = dict.fromkeys(directories, 0)
-	cow_extra = dict.fromkeys(directories, 0)
+	needed, cow_extra, files = (dict.fromkeys(directories, 0) for _ in range(3))
 	cow = {d for d in directories if is_on(d, COPY_ON_WRITE_FILESYSTEMS, mountinfo_lines)}
+	file_size = on_disk(file_size)
 	for counter in range(process_count):
 		directory = directories[counter % len(directories)]
-		if 'write' in modes or 'random' in modes:
-			existing = scan[counter][0]
-			# larger files of an earlier run make no room for the other workers, which may come first
-			needed[directory] += max(file_size * file_count - existing, 0)
-			if directory in cow:
-				cow_extra[directory] += existing
-		elif 'read' in modes:
-			# only the missing and wrong-size files are written
-			needed[directory] += file_size * scan[counter][1]
+		if any(mode in modes for mode in ('write', 'random', 'read')):
+			existing, wrong, missing = scan[counter]
+			files[directory] += missing
+			if 'write' in modes or 'random' in modes:
+				# larger files of an earlier run make no room for the other workers, which may come first
+				needed[directory] += max(file_size * file_count - existing, 0)
+				if directory in cow:
+					cow_extra[directory] += existing
+			else:
+				# only the missing and wrong-size files are written
+				needed[directory] += file_size * wrong
 		if 'comprehensive' in modes:
 			# it deletes each file after reading it
 			needed[directory] += file_size
+			files[directory] += 1
 		if 'simultaneous' in modes:
 			# the files to read are laid out first, then the writers' come beside them
-			needed[directory] += file_size * file_count * ((counter < writers) + (counter < readers))
-	return needed, cow_extra
+			simultaneous_files = file_count * ((counter < writers) + (counter < readers))
+			needed[directory] += file_size * simultaneous_files
+			files[directory] += simultaneous_files
+		if 'meta' in modes:
+			# empty, and all there at once
+			files[directory] += file_count
+	return needed, cow_extra, files
+
+def warn_few_inodes(files_by_dir, tl):
+	# a filesystem can have space left, and no inodes: then nobody can make a file there. Only a warning, as some say what
+	# they could make right now, not what they could make (and btrfs, which has no such limit, says 0 of 0)
+	if not hasattr(os, 'statvfs'):
+		return
+	filesystems = {}
+	for directory, files in files_by_dir.items():
+		filesystems.setdefault(os.stat(directory).st_dev, []).append((directory, files))
+	for group in filesystems.values():
+		files = sum(count for _, count in group)
+		state = os.statvfs(group[0][0])
+		if state.f_files and files > state.f_favail:
+			tl.teelog(f"Warning! This run makes {files} files in {', '.join(directory for directory, _ in group)}, where the filesystem "
+				f"has inodes for {state.f_favail} more. Reduce -fc or -pc.", level='warning')
 
 def space_pool(directory, mountinfo_lines):
 	# directories drawing on the same free space; btrfs subvolumes and ZFS datasets
@@ -1346,16 +1377,16 @@ def addToDicWithoutOverwrite(dic,key,value):
 	else:
 		dic[key] = value
 
-def add_key(keys, key, samples, process_count, total_time=None, late=(), estimated=False, planned_ops=None):
+def add_key(keys, key, samples, process_count, total_time=None, late=(), estimated=False, planned_ops=None, working=None):
 	# one result key of a pass, as one record: its op times and failed ops (a failed op carries its error text
 	# instead of a duration, see op_time), the pass's wall time, the workers that ran it and how late they started.
-	# planned_ops: the files of a failed layout pass. A repeated key is renamed (write_1,
-	# write_2, ...) with all its figures; returns the record
+	# planned_ops: the files of a failed layout pass; working: how many of the workers came back. A repeated key is
+	# renamed (write_1, write_2, ...) with all its figures; returns the record
 	times, failed = [], []
 	for sample in samples:
 		(failed if isinstance(sample, str) else times).append(sample)
 	record = {'times': times, 'failed': failed, 'total_time': total_time, 'process_count': process_count,
-		'late': (len(late), max(late) if late else 0.0), 'estimated': estimated, 'planned_ops': planned_ops}
+		'late': (len(late), max(late) if late else 0.0), 'estimated': estimated, 'planned_ops': planned_ops, 'working': working}
 	addToDicWithoutOverwrite(keys, key, record)
 	return record
 
@@ -1813,8 +1844,9 @@ def write_report_file(path, write_content, tl, report_errors, newline=None, open
 		return False
 	return True
 
-def summarize_key(times, failed, effective_pc, total_time, file_size, has_bytes):
-	# raw numbers for one result key; the text report and the JSON are both built from this
+def summarize_key(times, failed, effective_pc, total_time, file_size, has_bytes, working=None):
+	# raw numbers for one result key; the text report and the JSON are both built from this. working: how many of the
+	# effective_pc workers came back with results, all of them by default: the call figures are of those
 	stats = {'ops': len(times), 'failed': len(failed), 'first_error': str(failed[0]) if failed else None,
 		'process_count': effective_pc, 'total_bytes': file_size * len(times) if has_bytes else None,
 		'bytes_per_s_call': None, 'bytes_per_s_sync': None, 'io_time_pct': None,
@@ -1826,9 +1858,9 @@ def summarize_key(times, failed, effective_pc, total_time, file_size, has_bytes)
 	count = len(times)
 	stats['latency_s'] = {'avg': sum(times) / count, 'median': times[count // 2], 'p1': times[int(count * 0.01)],
 		'p99': times[int(count * 0.99)], 'p99_9': times[int(count * 0.999)], 'max': times[-1]}
-	stats['iops_call'], stats['iops_sync'] = calc_iops(times, total_time, effective_pc)
+	stats['iops_call'], stats['iops_sync'] = calc_iops(times, total_time, working or effective_pc)
 	if has_bytes:
-		total_p_time = sum(times) / effective_pc
+		total_p_time = sum(times) / (working or effective_pc)
 		if total_p_time > 0:
 			stats['bytes_per_s_call'] = stats['total_bytes'] / total_p_time
 		if total_time and total_time > 0:
@@ -1982,9 +2014,15 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	global largest_worker_run
 	modes, directories, process_count = options.modes, options.directories, options.process_count
 	file_size, file_count = int(options.file_size), options.file_count
-	for directory in directories:
-		os.makedirs(directory, exist_ok=True)
 	mountinfo = read_mountinfo()
+	for directory in directories:
+		made = not os.path.isdir(directory)
+		os.makedirs(directory, exist_ok=True)
+		mount = find_mount(os.path.realpath(directory), mountinfo)
+		# a share that is not mounted shows here: its directory is on the disk below, or was not there at all
+		where = f" is on {mount.point} ({mount.fstype}, {mount.source})" if mount else ''
+		if made or where:
+			tl.teeprint(directory + where + (' and' if made and where else '') + (' was not there: iotest has made it' if made else ''))
 	notes = [], []
 	if modes != ['benchmark']:
 		notes[0].extend(filter(None, (memory_warning(d, mountinfo) for d in directories)))
@@ -1997,7 +2035,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teelog(note, level='warning')
 
 	if verifies_first(options):
-		scan = [(existing, 0) for existing, _ in scan]
+		scan = [(existing, 0, 0) for existing, _, _ in scan]
 	block_size = effective_block_size(options.block_size, file_size)
 	worker_needs = functools.partial(memory_per_process, buffer_size=content_size(file_size, block_size), file_count=file_count,
 		timeline=options.timeline, read_size=block_size or file_size)
@@ -2005,13 +2043,13 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 
 	def space(count):
 		# while a tuning looks for the split, all but one can be of either role
-		writers, readers = (count - 1, count - 1) if tuning else (simultaneous_split(count, write_count)[0], count)
+		writers, readers = (count - 1, count - 1) if tuning else simultaneous_split(count, write_count)
 		return space_needed(modes, file_size, file_count, count, directories, writers, readers, mountinfo, scan)
 
 	def memory_needed(count, margin=MEMORY_MARGIN):
 		# by the pass that takes the most (a layout pass has only the workers whose files are not there), and by the test
 		# files where they are in memory themselves
-		laying_out = sum(1 for _, wrong in scan[:count] if wrong)
+		laying_out = sum(1 for _, wrong, _ in scan[:count] if wrong)
 		workers = max(count * worker_needs(modes, margin=margin), laying_out * worker_needs([*modes, 'layout'], margin=margin))
 		needed = space(count)[0] if in_memory else {}
 		return workers + sum(needed[d] for d in in_memory)
@@ -2036,7 +2074,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 			process_count = fitting_count
 			tl.teeerror(f"Reducing the number of processes to {process_count}")
 	# the disk check needs the final process_count, but runs before the memory pause
-	needed, cow_extra = space(process_count)
+	needed, cow_extra, files = space(process_count)
+	warn_few_inodes(files, tl)
 	if not check_free_space(needed, tl, mountinfo, cow_extra):
 		sys.exit(1)
 	if memory_needed(process_count) > memory * 0.9:
@@ -2105,7 +2144,7 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 	start_notes = []
 	start_late = []
 	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
-	missing = [counter for counter, (_, wrong) in enumerate(scan[:process_count]) if wrong]
+	missing = [counter for counter, (_, wrong, _) in enumerate(scan[:process_count]) if wrong]
 	checking = verifies_first(options)
 	# (pass, mode, its workers' records) of each pass; None each without --timeline
 	timeline_passes = []
@@ -2211,13 +2250,13 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 		if mode == 'simultaneous':
 			run_id = simultaneous_run_id or tl.currentDateTime
 			try:
-				if not simultaneous_skip_layout and not lay_out(run_id, range(process_count)):
+				if not simultaneous_skip_layout and not lay_out(run_id, range(read_count)):
 					# the finally below still cleans the tree up
 					continue
 				tl.teeprint(f"Simultaneous mode: {write_count} writers + {read_count} readers...")
 				roles = {'write': write_count, 'read': read_count}
 				for role, (results, dead_errors, late) in run_pass(mode, roles, run_id).items():
-					add_key(keys, role, itertools.chain(result_samples(results), dead_errors), roles[role], pass_time(results), late)
+					add_key(keys, role, itertools.chain(result_samples(results), dead_errors), roles[role], pass_time(results), late, working=len(results))
 			finally:
 				if not simultaneous_skip_cleanup:
 					to_the_end(cleanup_simultaneous_tree, directories, run_id)
@@ -2228,7 +2267,7 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 		if mode == 'comprehensive':
 			# a worker's record holds each file's write, move, stat and read in turn
 			records = [add_key(keys, key, itertools.chain(result_samples(results, every=4, offset=offset), dead_errors),
-				process_count, late=late, estimated=True) for offset, key in enumerate(('write', 'move', 'stat', 'read'))]
+				process_count, late=late, estimated=True, working=len(results)) for offset, key in enumerate(('write', 'move', 'stat', 'read'))]
 			# the pass's wall time, split across the four by their share of op time
 			sums = [sum(record['times']) for record in records]
 			for record, part in zip(records, sums):
@@ -2237,12 +2276,11 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 			# each op's kind is in its worker's record; dead workers never reported, so their kind is unknown
 			for kind in ('write', 'read'):
 				if any(OP_CODES[kind] in kinds for _, kinds, _, _ in results):
-					add_key(keys, 'random_' + kind, result_samples(results, kind=OP_CODES[kind]), process_count, total_time, late)
+					add_key(keys, 'random_' + kind, result_samples(results, kind=OP_CODES[kind]), process_count, total_time, late, working=len(results))
 			if dead_errors:
 				add_key(keys, 'random', dead_errors, process_count, total_time, late)
 		else:
-			add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, total_time, late)
-		warn_late_starts(tl, mode, late, process_count)
+			add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, total_time, late, working=len(results))
 	report_errors = []
 	writes_reports = not options.no_report and bool(keys)
 	# an explicit --timeline is written also with -nr (and -S), like --json
@@ -2255,7 +2293,8 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 	threshold_to_report_anomaly = options.threshold_to_report_anomaly
 	key_stats = {}
 	for mode, record in keys.items():
-		stats = summarize_key(record['times'], record['failed'], record['process_count'], record['total_time'], file_size, 'write' in mode or 'read' in mode)
+		stats = summarize_key(record['times'], record['failed'], record['process_count'], record['total_time'], file_size, 'write' in mode or 'read' in mode,
+			record['working'])
 		key_stats[mode] = stats
 		failed = record['failed']
 		planned_ops = record['planned_ops']

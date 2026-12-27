@@ -273,7 +273,7 @@ iotest.climain()
 @posix_only
 @pytest.mark.parametrize("in_hook", [False, pytest.param(True, marks=pytest.mark.skipif(sys.version_info < (3, 7), reason="no such hooks"))])
 # the one process of the generation benchmark, the first of the layout pass and the first of the timed one
-@pytest.mark.parametrize("number", [1, 2, 4])
+@pytest.mark.parametrize("number", [1, 2, 3])
 def test_a_stop_that_comes_while_a_process_is_started_ends_the_run(started_run, tmp_path, number, in_hook):
     work = tmp_path / "w"
     proc, pids = started_run("-fs", "1k", "-fc", "2", "-d", str(work), "--start_at", str(time.time() + 3600), "simultaneous",
