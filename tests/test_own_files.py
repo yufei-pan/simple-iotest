@@ -190,7 +190,7 @@ def test_a_meta_folder_that_is_somebody_elses_link_is_refused(run_main, work_dir
 @pytest.mark.patches_workers
 def test_the_tree_of_a_simultaneous_run_is_never_somebody_elses(run_main, work_dir, other, somebody_elses_link):
     somebody_elses_link(work_dir / ".iotest_simul_t", other)
-    result = run_main(["simultaneous"], process_count=2, simultaneous_run_id="t")
+    result = run_main(["simultaneous"], process_count=4, simultaneous_run_id="t")
     assert_untouched(other)
     assert result["failedOps"] == {"layout": [DIED] * 2}
 

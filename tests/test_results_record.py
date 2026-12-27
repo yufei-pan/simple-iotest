@@ -62,7 +62,7 @@ def test_add_key_takes_the_samples_in_one_pass(iotest_mod):
         [0.25, 0.5])
     assert keys == {"write": added}
     assert added == {"times": [0.5, 0.25], "failed": ["boom", "dead"], "total_time": 1.5, "process_count": 2,
-                     "late": (2, 0.5), "estimated": False, "planned_ops": None}
+                     "late": (2, 0.5), "estimated": False, "planned_ops": None, "working": None}
 
 
 def test_a_repeated_key_is_renamed_with_all_its_figures(iotest_mod):

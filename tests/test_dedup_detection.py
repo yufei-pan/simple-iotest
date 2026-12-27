@@ -74,14 +74,14 @@ def test_main_skips_the_warning_with_unique(run_main, work_dir, rec_tl, iotest_m
     lines = [ROOT, mountinfo_line(os.path.realpath(work_dir), "nfs4", "server:/export")]
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
     run_main(["write"], tl=rec_tl, unique=True)
-    assert not any("nfs4" in m for m in rec_tl.messages)
+    assert not any("deduplicate" in m for m in rec_tl.messages)
 
 
 def test_modes_that_write_nothing_skip_dedup_detection(run_main, work_dir, rec_tl, iotest_mod, monkeypatch):
     lines = [ROOT, mountinfo_line(os.path.realpath(work_dir), "nfs4", "server:/export")]
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
     run_main(["index"], tl=rec_tl)
-    assert not any("nfs4" in m for m in rec_tl.messages)
+    assert not any("deduplicate" in m for m in rec_tl.messages)
 
 
 # ---------------------------------------------------------------------------
