@@ -9,11 +9,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: Python can do that on macOS, or somebody needs linked worker directories there in a `-d` that others can write in.
 - Approved: 2026-12-25, chief's decisions C1362 and C1363 (not the user's words; the user may reverse them): links are followed on macOS as on Linux, and what is left is a known limitation. Undo: "follow another user's link on macOS too, with one warning line".
 
+### Where the hard limit on open files is 1024, about 330 processes are the most
+- Kind: known limitation
+- What the operator sees: with a hard limit of 1024 open files (`ulimit -n 1024` in a script sets the soft and the hard one) a run of more than about 330 processes ends in "Too many open files", before any figure; 3.73.0 ran about 500 there. With the usual limits (1024 soft, more than that hard) 3.74.0 raises the soft one by itself. Way out: a higher hard limit, or fewer processes.
+- Why: each process sends its results through a pipe of its own, one open file more than before (3 in place of 2). That took out a helper process on which a run could hang; one pipe for all would need a lock that a killed process keeps.
+- Revisit when: somebody runs more than 330 processes under such a limit.
+- Approved: 2026-12-27, chief's decision C1626 (not the user's words). The user did not ask for it. Undo: "one pipe for all processes, with its lock, in a later version".
+
 ### On Python 3.6 a `-d` whose name is not valid text ends the run in a traceback
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: in a UTF-8 locale and without `-S`, a traceback and exit 1 before any test file is written. From Python 3.7 the name is printed escaped.
 - Why: Python 3.6 cannot change how its stdout treats such text, and another stdout put in its place closes the first one's stream when it goes.
-- Revisit when: the next version, unless it becomes a known limitation.
+- Revisit when: never by itself: Python 3.6 is past its end.
+- Approved: 2026-12-27, chief's decision C1626 (not the user's words). The user did not ask for it. Undo: "leave it a deferral".
 
 ### On ZFS the memory check counts the memory that ZFS keeps as a cache (the ARC) as used
 - Kind: deferred
