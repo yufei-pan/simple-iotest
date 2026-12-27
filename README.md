@@ -242,6 +242,7 @@ What else changes:
 - SIGTERM and SIGHUP end the whole run, and `-cl` and the hint about the files left work also when a run fails or is stopped ([Stopping a run](#stopping-a-run)). 3.72.0's workers went on without their main process, and its manager process stayed for good.
 - `-ts` below one file per worker makes the files smaller or, with `-fs` given, starts fewer processes (`-ts 100m` wrote 1.05 GiB); with `-fs` and `-pc` both given the run says what it takes. `simultaneous` exits 2 when only one process fits. To read or `--verify` the files of such an older run, give the `-fs`, `-fc` and `-pc` that it printed.
 - On Linux and macOS a worker's directory that is a link is refused unless root or the user who runs iotest (or called `sudo`) made it ([Test files](#test-files)).
+- There a test or result file that is a link, or that has a second name, is replaced by a new file, where 3.72.0 wrote through it.
 - The log and the messages name only the host and port of `-addr`.
 - On macOS with Python before 3.11 (Apple's `/usr/bin/python3` is 3.9), up to 128 workers may be done at the same moment. In 3.72.0 the queue for them held 16, so that of many some could be refused, and their results lost (`ConnectionRefusedError`, exit 1).
 - For code that imports iotest: the worker, layout and tuner functions changed (`worker()` no longer writes files it does not find), and `totalTime` has no entry for a pass whose workers all died.
