@@ -123,7 +123,7 @@ mssh node[1-8] "iotest -d /scratch/\$(hostname) --start_at $T -j /scratch/iotest
 
 ### Exit codes
 - `0`: the run completed and every operation succeeded.
-- `1`: at least one I/O operation failed (the report shows how many and the first error; a `--verify` mismatch counts as a failed read), the target does not have enough free space, or one process alone needs more memory than there is (nothing is written), throughput tuning could not reach its target, a layout pass could not write every file (the timed pass that reads them does not run; the failures count as failed `layout` ops), or a result file could not be written (the report is still printed).
+- `1`: at least one I/O operation failed (the report shows how many and the first error; a `--verify` mismatch counts as a failed read), the target does not have enough free space, or even one process (`simultaneous`: two) needs more memory than the machine or its limit has (nothing is written), throughput tuning could not reach its target, a layout pass could not write every file (the timed pass that reads them does not run; the failures count as failed `layout` ops), or a result file could not be written (the report is still printed).
 - `2`: invalid arguments, e.g. `-fc 0` or an unparseable `-fs`.
 - `143`, `129`: [stopped](#stopping-a-run) by SIGTERM or SIGHUP.
 
@@ -209,7 +209,7 @@ options:
 ## Upgrading to 3.74.0 from 3.73.0
 
 The options, test files, CSV columns, JSON fields and timeline are unchanged. What a script can notice:
-- Exit 1 before anything is written: when even one process (`simultaneous`: two) needs more memory than the whole machine has, or than the limit of a container or a batch job leaves, where 3.73.0 warned, waited 15 seconds and went on; and when very many small files would fill the disk, as each now counts for whole blocks of 4 KiB. A nearly full disk is refused as well where the room was to come from larger files of an earlier run: they make room only for the workers that write over them now, so delete them first.
+- Exit 1 before anything is written: when even one process (`simultaneous`: two) needs more memory than the whole machine has, or than the limit of a container or a batch job leaves, where 3.73.0 went on; and when very many small files would fill the disk, as each now counts for whole blocks of 4 KiB. A nearly full disk is refused as well where the room was to come from larger files of an earlier run: they make room only for the workers that write over them now, so delete them first.
 - Fewer processes than `-pc`, with a message, in more cases: on macOS, under the memory limit of a container or a batch job, with test files on a tmpfs, and with very many processes, which now count for 8 MiB each beside their test data (24 MiB on macOS). The JSON's `process_count` of a result says how many ran, as before. A `read` that runs fewer processes reads (with `--verify`: checks) only their files, and can still exit 0. The 15-second warning can come in these cases too.
 - Where the hard limit on open files is 1024 as well (`ulimit -n 1024` sets both), about 330 processes fit, where about 500 did: each takes 3 of them, not 2. Give a higher one there.
 - `-S` prints errors to stderr: why a run exits 1, or is short of memory. With `-S -nl` 3.73.0 said nothing.
@@ -219,7 +219,7 @@ The options, test files, CSV columns, JSON fields and timeline are unchanged. Wh
 
 What else changes:
 - `simultaneous` lays out files for its readers alone: half the time and space of that pass.
-- Where workers died (exit 1), the call bandwidth, call IOPS and `IO time %` are those of the workers that came back. With half of them dead the first two were twice too high, and `IO time %` half of what it was.
+- Where workers died (exit 1), the call bandwidth, call IOPS and `IO time %` are those of the workers that came back. With half of them dead the first two were twice too high, and `IO time %` half the true figure.
 - `Generation speed` reads higher than 3.73.0's on the same machine (about 1.5 times without numpy): test data is made faster. Do not compare the two.
 - On Linux 4.7 to 4.15 the last part of a file, if it does not fill 4 KiB, was read from memory: all of a smaller file. Now it leaves the page cache like the rest.
 - Runs that failed and now go well: about 500 processes and more with the usual soft `ulimit -n` of 1024 and a higher hard one; text that stdout cannot show, which is printed escaped (from Python 3.7); a machine with no thread left, where the run hung. There is no `Manager` process any more.
