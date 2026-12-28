@@ -225,7 +225,7 @@ The options, test files, CSV columns, JSON fields and timeline are unchanged. Wh
 What else changes:
 - `simultaneous` lays out files for its readers alone: half the time and space of that pass.
 - Where workers died (exit 1), the call bandwidth, call IOPS and `IO time %` are those of the workers that came back. With half of them dead the first two were twice too high, and `IO time %` half the true figure.
-- `Generation speed` reads higher than 3.73.0's on the same machine (about 1.5 times without numpy): test data is made faster. Do not compare the two.
+- `Generation speed` can read higher than 3.73.0's on the same machine (without numpy 1.0 to 1.35 times as high, by the medians on CentOS 7): test data is made faster. Do not compare the two.
 - On Linux 4.7 to 4.15 the last part of a file, if it does not fill 4 KiB, was read from memory: all of a smaller file. Now it leaves the page cache like the rest.
 - Runs that failed and now go well: about 500 processes and more with the usual soft `ulimit -n` of 1024 and a higher hard one; text that stdout cannot show, which is printed escaped (from Python 3.7); a machine with no thread left, where the run hung. There is no `Manager` process any more.
 - For code that imports iotest: `worker()`, `layout_worker()` and `benchmarkGenSpeed()` return their results and take no lists for them. `main()` and `run_iotest()` take and return the same.
