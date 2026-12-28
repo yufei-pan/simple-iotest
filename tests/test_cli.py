@@ -265,25 +265,25 @@ def test_a_run_raises_the_limit_on_open_files_as_far_as_it_needs(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ulimit")
-def test_more_processes_than_the_limit_on_open_files_has_room_for_end_the_run_in_one_line(tmp_path):
-    # up to 3.74.0 such a run ended in tracebacks, multiprocessing's own among them
+def test_a_run_has_as_many_processes_as_the_limit_on_open_files_has_room_for(tmp_path):
+    # up to 3.74.0 a run with more ended in tracebacks, multiprocessing's own among them
     import resource
     work = tmp_path / "w"
 
-    def run(count):
+    def run(limit, count, *modes):
         return subprocess.run([sys.executable, str(MODULE), "-fs", "1k", "-fc", "1", "-pc", str(count), "-bt", "1", "-nl", "-nr", "-z",
-                               "-d", str(work), "write", "read"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
-                              check=False, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100)))
+                               "-d", str(work), *modes], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                              check=False, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit)))
 
-    proc = run(60)
+    # not even the two that simultaneous needs: nothing is written
+    proc = run(19, 4, "simultaneous")
     assert proc.returncode == 1 and "Traceback" not in proc.stdout, proc.stdout
+    assert "has no room for 2 processes. Nothing was written." in proc.stdout and list(work.iterdir()) == []
+    proc = run(100, 60, "write", "read")
+    assert proc.returncode == 0 and "Traceback" not in proc.stdout, proc.stdout
     line, = [line for line in proc.stdout.splitlines() if "ulimit" in line]
-    assert "Nothing was written" in line and list(work.iterdir()) == []
-    # as many as it names do run
-    fitting = int(re.search(r"room for (\d+) processes, not 60", line).group(1))
-    assert fitting >= 25
-    proc = run(fitting)
-    assert proc.returncode == 0, proc.stdout
+    fitting = int(re.search(r"room for (\d+) processes, not 60: reducing the number of processes to \1\. Raise the hard limit", line).group(1))
+    assert fitting >= 25 and len(list(work.iterdir())) == fitting
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ulimit")

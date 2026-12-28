@@ -11,7 +11,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### Where the hard limit on open files is 1024, about 330 processes are the most
 - Kind: known limitation
-- What the operator sees: with a hard limit of 1024 open files (`ulimit -n 1024` in a script sets the soft and the hard one) a run of more than about 330 processes exits 1 before anything is written, with one line that says how many fit; 3.73.0 ran about 500 there. With the usual limits (1024 soft, more than that hard) 3.74.0 raises the soft one by itself. Way out: a higher hard limit, or fewer processes.
+- What the operator sees: with a hard limit of 1024 open files (`ulimit -n 1024` in a script sets the soft and the hard one) a run of more than about 330 processes runs about 330, with one line that says so; 3.73.0 ran about 500 there. With the usual limits (1024 soft, more than that hard) 3.74.0 raises the soft one by itself. Way out: a higher hard limit.
 - Why: each process sends its results through a pipe of its own, one open file more than before (3 in place of 2). That took out a helper process on which a run could hang; one pipe for all would need a lock that a killed process keeps.
 - Revisit when: somebody runs more than 330 processes under such a limit.
 - Approved: 2026-12-27, chief's decision C1626 (not the user's words). The user did not ask for it. Undo: "one pipe for all processes, with its lock, in a later version".

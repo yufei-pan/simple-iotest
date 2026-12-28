@@ -2115,9 +2115,14 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	# one that ran out of open files halfway through starting its workers ended in tracebacks, multiprocessing's own among them
 	fitting_count = allow_open_files(process_count)
 	if fitting_count < process_count:
-		tl.teeerror(f"The limit on open files (ulimit -n) has room for {fitting_count} processes, not {process_count}. Nothing was written. "
-			"Give fewer with -pc, or raise the hard limit (ulimit -Hn).")
-		sys.exit(1)
+		fewest = 2 if 'simultaneous' in modes else 1
+		if fitting_count < fewest:
+			tl.teeerror(f"The limit on open files (ulimit -n) has no room for {fewest} process{'es' if fewest > 1 else ''}. "
+				"Nothing was written. Raise the hard limit (ulimit -Hn).")
+			sys.exit(1)
+		tl.teeerror(f"The limit on open files (ulimit -n) has room for {fitting_count} processes, not {process_count}: reducing the "
+			f"number of processes to {fitting_count}. Raise the hard limit (ulimit -Hn) for more.")
+		process_count = fitting_count
 	# the disk check needs the final process_count, but runs before the memory pause
 	needed, cow_extra, files = space(process_count)
 	warn_few_inodes(files, tl)
