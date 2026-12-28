@@ -48,7 +48,7 @@ try:
 except ImportError:
 	numpy_available = False
 
-version = '3.74.0'
+version = '3.75.0'
 COMMIT_DATE = '2026-12-27'
 __version__ = version
 
@@ -1438,6 +1438,15 @@ def dead_worker_errors(processes, file_count):
 			errors.extend([f"worker process exited with code {p.exitcode} before reporting results"] * file_count)
 	return errors
 
+def unchecked_files(scan, process_count, file_count):
+	# an error text for each file of the workers that check_run() had no room for, where an earlier run has left some: a
+	# --verify that has not read them does not know whether they are whole
+	errors = []
+	for counter, (existing, _, _) in enumerate(scan):
+		if counter >= process_count and existing:
+			errors.extend([f"not checked: no room for the process that reads the files of {worker_counter_name(counter)}"] * file_count)
+	return errors
+
 def total_failed_ops(result):
 	# layout write failures are failed ops too, under their layout key
 	return sum(len(errors) for errors in result.get('failedOps', {}).values())
@@ -2332,6 +2341,8 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 			if dead_errors:
 				add_key(keys, 'random', dead_errors, process_count, total_time, late)
 		else:
+			if mode == 'read' and checking:
+				dead_errors += unchecked_files(scan, process_count, file_count)
 			add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, total_time, late, working=len(results))
 	report_errors = []
 	writes_reports = not options.no_report and bool(keys)
