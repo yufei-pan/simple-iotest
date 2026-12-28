@@ -209,6 +209,7 @@ options:
 ## Upgrading to 3.75.0 from 3.74.0
 
 - A run with more processes than the limit on open files has room for ends before anything is written, with one line that says how many fit (exit 1). It ended in tracebacks.
+- On Python 3.6 and 3.7, the processes of a run whose main process was killed (SIGKILL) end without a `BrokenPipeError` each.
 
 ## Upgrading to 3.74.0 from 3.73.0
 

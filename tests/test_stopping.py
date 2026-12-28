@@ -407,6 +407,8 @@ def test_a_killed_run_leaves_no_process_after_its_pass(started_run, tmp_path):
     pids.update(descendants(proc.pid))
     proc.kill()
     assert all_gone(pids, 60)
+    # and none has a word to say as it ends, with nobody left to read its result
+    assert proc.stderr.read() == ""
 
 
 # the second of two workers waits with 5 MiB, of which its pipe holds 64 KiB, until it is its turn, which never comes

@@ -152,7 +152,12 @@ class Process(multiprocessing.Process):
 		end_with_parent()
 		show_any_text()
 		self.reader.close()
-		self.writer.send(self._target(*self._args))
+		result = self._target(*self._args)
+		try:
+			self.writer.send(result)
+		except BrokenPipeError:
+			# the main process is gone, which Python 3.6 and 3.7 cannot tell before this: nobody is left to read it
+			pass
 
 	def finish(self):
 		# in the main process: waits until the worker has ended, with its result, or None when it was killed or failed. A
