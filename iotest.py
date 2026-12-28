@@ -170,21 +170,30 @@ class Process(multiprocessing.Process):
 		while self.is_alive():
 			self.join(1)
 
+# the open files of a run beside those of its workers: up to 12 were seen (Linux, Python 3.6, 3.11 and 3.14, fork and
+# fork server, with and without tee-logger's log files), and a few more for what the caller holds
+OTHER_OPEN_FILES = 16
+
 def allow_open_files(process_count):
 	# raises the soft limit on open files (ulimit -n: 1024 on most hosts, 256 on macOS) as far as this many workers need and
 	# the hard one lets it: three for each here (its pipe, and two of multiprocessing's own), and a few for everything else,
-	# also in a forked worker, which has copies of all of them. Not further: macOS refuses "unlimited"
+	# also in a forked worker, which has copies of all of them. Not further: macOS refuses "unlimited".
+	# Returns how many of them the limit then has room for
 	if resource is None:
-		return
+		return process_count
 	needed = 3 * process_count + 64
 	soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-	if soft == resource.RLIM_INFINITY or soft >= needed:
-		return
-	try:
-		resource.setrlimit(resource.RLIMIT_NOFILE, (needed if hard == resource.RLIM_INFINITY else min(needed, hard), hard))
-	except (OSError, ValueError):
-		# macOS allows no more than its kern.maxfilesperproc. Too many open files name themselves
-		pass
+	if soft != resource.RLIM_INFINITY and soft < needed:
+		try:
+			resource.setrlimit(resource.RLIMIT_NOFILE, (needed if hard == resource.RLIM_INFINITY else min(needed, hard), hard))
+		except (OSError, ValueError):
+			# macOS allows no more than its kern.maxfilesperproc
+			pass
+		soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+	if soft == resource.RLIM_INFINITY:
+		return process_count
+	# multiprocessing holds two of each worker's from Python 3.8 on, one before
+	return min(process_count, (soft - OTHER_OPEN_FILES) // (3 if sys.version_info >= (3, 8) else 2))
 
 def end_processes(processes):
 	# by SIGKILL, which no process can miss: Python drops a SIGTERM that a process gets right after it was forked
@@ -2098,6 +2107,12 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		if fitting_count < process_count:
 			process_count = fitting_count
 			tl.teeerror(f"Reducing the number of processes to {process_count}")
+	# one that ran out of open files halfway through starting its workers ended in tracebacks, multiprocessing's own among them
+	fitting_count = allow_open_files(process_count)
+	if fitting_count < process_count:
+		tl.teeerror(f"The limit on open files (ulimit -n) has room for {fitting_count} processes, not {process_count}. Nothing was written. "
+			"Give fewer with -pc, or raise the hard limit (ulimit -Hn).")
+		sys.exit(1)
 	# the disk check needs the final process_count, but runs before the memory pause
 	needed, cow_extra, files = space(process_count)
 	warn_few_inodes(files, tl)
@@ -2112,7 +2127,6 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teelog(f"Exit now (press Ctrl+C) or iotest will continue anyway in {MEMORY_WARNING_PAUSE} seconds...",level='critical')
 		time.sleep(MEMORY_WARNING_PAUSE)
 		tl.teelog("Warning! Continuing anyway... ",level='warning')
-	allow_open_files(process_count)
 	# not before the pause: a run that is stopped there has written nothing, and the files are an earlier run's
 	largest_worker_run = process_count if any(mode in WORKER_FILE_MODES for mode in modes) else 0
 	return process_count, notes

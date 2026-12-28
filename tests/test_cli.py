@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -261,6 +262,28 @@ def test_a_run_raises_the_limit_on_open_files_as_far_as_it_needs(tmp_path):
                           check=False, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, hard)))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert f"limits {3 * 40 + 64} {hard}" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ulimit")
+def test_more_processes_than_the_limit_on_open_files_has_room_for_end_the_run_in_one_line(tmp_path):
+    # up to 3.74.0 such a run ended in tracebacks, multiprocessing's own among them
+    import resource
+    work = tmp_path / "w"
+
+    def run(count):
+        return subprocess.run([sys.executable, str(MODULE), "-fs", "1k", "-fc", "1", "-pc", str(count), "-bt", "1", "-nl", "-nr", "-z",
+                               "-d", str(work), "write", "read"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                              check=False, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100)))
+
+    proc = run(60)
+    assert proc.returncode == 1 and "Traceback" not in proc.stdout, proc.stdout
+    line, = [line for line in proc.stdout.splitlines() if "ulimit" in line]
+    assert "Nothing was written" in line and list(work.iterdir()) == []
+    # as many as it names do run
+    fitting = int(re.search(r"room for (\d+) processes, not 60", line).group(1))
+    assert fitting >= 25
+    proc = run(fitting)
+    assert proc.returncode == 0, proc.stdout
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ulimit")

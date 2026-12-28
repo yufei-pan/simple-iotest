@@ -98,7 +98,7 @@ SIGKILL leaves the files where they are. A later `read` or `write` run with the 
 - Start delay: each pass starts at a common time, far enough ahead for the workers to start, make their file content (timed by the generation benchmark) and allocate their read buffers; the `Read buffer alloc time` and `Process start delay` lines show the estimate.
 - Late starts: workers wait for a common start time. If some reach it late (for example, a slow start under heavy load), the report adds a line such as `Late starts:  3 of 36 workers, up to 0.0412 s late (sync figures include the delay)` and a warning is logged, even without `-v`. The returned result also carries them as `late_starts`.
 - Memory in place of a disk: where `-d` is on a tmpfs, or on an overlay mounted `volatile` (the root of some containers), on which fsync does nothing, the figures are those of memory. On Linux iotest warns; give a directory on the disks, for a container one mounted into it.
-- Many processes: each takes 3 of the open files that `ulimit -n` allows. iotest raises the soft limit as far as the run needs and the hard one lets it.
+- Many processes: each takes 3 of the open files that `ulimit -n` allows (2 before Python 3.8). iotest raises the soft limit as far as the run needs and the hard one lets it. Where that is not far enough, it says how many processes fit, and exits 1 before anything is written.
 
 ### Per-operation timeline
 With `-tl/--timeline`, iotest also writes `<name>_ops.csv` (next to the other result files, in the first `-d` directory), one row per attempted operation, so you can see SSD cache exhaustion, throttling or stalls over time. It is off by default, and `-tl` writes it even with `-nr` or `-S`. Columns: `pass` (1-based index of the pass in this run; a simultaneous run is one pass), `mode` (the pass's mode; the three passes of a `meta` run all say `meta`), `op` (`write`, `read`, `move`, `stat`, `index`, `create` or `unlink`), `worker` (the worker's name, as used for its directory: `0000`, `0001`, ...), `file_index` (1-based), `start_s` (seconds from the pass's common start time to the operation's start, 6 decimals; for a failed operation, when the attempt began), `duration_s` (6 decimals, empty for a failed operation) and `error` (empty on success, the error text on failure). Rows are sorted by pass, then `start_s`. Workers that died before reporting have no rows. Throughput tuning attempts do not record it; the final tuning run does.
@@ -205,6 +205,10 @@ options:
                         min' +%s)), so several hosts start together. Clocks must be in sync
   -V, --version         show program's version number and exit
 ```
+
+## Upgrading to 3.75.0 from 3.74.0
+
+- A run with more processes than the limit on open files has room for ends before anything is written, with one line that says how many fit (exit 1). It ended in tracebacks.
 
 ## Upgrading to 3.74.0 from 3.73.0
 
