@@ -209,7 +209,7 @@ options:
 ## Upgrading to 3.75.0 from 3.74.0
 
 - A run with more processes than the limit on open files has room for runs as many as fit, with one line that says so (raise `ulimit -Hn` for more). It ended in tracebacks.
-- `--verify` with a `read` pass that comes first: where too little memory or too few open files lower the number of processes, the files of those that do not run count as failed (`not checked: ...`), and iotest exits 1. With too little memory it exited 0, whatever was in them.
+- `--verify` with a `read` pass that comes first (not with `-rtpt`, which picks the number of processes itself): where too little memory or too few open files lower the number of processes, the files of those that do not run count as failed (`not checked: ...`), and iotest exits 1. With too little memory it exited 0, whatever was in them.
 - On Python 3.6 and 3.7, the processes of a run whose main process was killed (SIGKILL) end without a `BrokenPipeError` each.
 
 ## Upgrading to 3.74.0 from 3.73.0

@@ -28,3 +28,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: where the ARC fills most of the memory, fewer processes than `-pc`, with a message, or the 15-second warning, though they would fit. 3.73.0 does the same. Way out: a smaller ARC for the time of the run (`zfs_arc_max`).
 - Why: Linux's MemAvailable leaves the ARC out, and how fast it shrinks under many workers has not been measured.
 - Revisit when: the next version: count `size` minus `c_min` of `/proc/spl/kstat/zfs/arcstats`, once it was tried on a machine with a full ARC.
+
+### Where a run just fits a container's memory limit, a process can still be killed
+- Kind: deferred
+- What the operator sees: in a container of 400 MB without swap `-fs 20m -fc 1 -pc 30 write` runs 11 processes, and in about one run of three one of them is killed (exit 1, `-9`). 3.74.0 does the same.
+- Way out: a smaller `-pc`.
+- Why: what else fills the memory for a moment there has not been looked at.
+- Revisit when: the next version: measure what a process takes at its peak under such a limit.
+- Noted: 2026-12-28, found by the last reading of 3.75.0.
