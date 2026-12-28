@@ -96,6 +96,25 @@ def test_a_verified_read_reports_files_that_are_gone_or_cut_short(run_main, iote
     assert {p: p.read_bytes() for p in work_dir.glob("*/*.bin")} == left
 
 
+@pytest.mark.parametrize("short_of", ["memory", "open files"])
+def test_a_verified_read_reports_the_files_that_it_had_no_room_to_check(run_main, iotest_mod, work_dir, memory_left, monkeypatch, short_of):
+    run_main(["write"], process_count=3, file_count=2, verify=True)
+    if short_of == "memory":
+        memory_left(1.5 * iotest_mod.memory_per_process(["read"], 1024, 2))
+    else:
+        monkeypatch.setattr(iotest_mod, "allow_open_files", lambda process_count: 1)
+    # the fourth and the fifth have no files: the run that wrote them had no more than three either
+    result = run_main(["read"], process_count=5, file_count=2, verify=True)
+    assert result["process_count"] == 1 and len(result["outResults"]["read"]) == 2
+    assert result["failedOps"]["read"] == [
+        f"not checked: no room for the process that reads the files of {name}" for name in ("0001", "0001", "0002", "0002")]
+    # what this run wrote itself is what it checks, and a benchmark of reads checks nothing
+    for modes, verify in ((["write", "read"], True), (["read"], False)):
+        result = run_main(modes, process_count=5, file_count=2, verify=verify)
+        assert result["process_count"] == 1
+        assert iotest_mod.total_failed_ops(result) == 0
+
+
 def test_a_verified_read_of_a_damaged_file_needs_no_free_space(run_main, iotest_mod, work_dir, monkeypatch):
     run_main(["write"], verify=True)
     (work_dir / "0000" / "temp_1.bin").unlink()

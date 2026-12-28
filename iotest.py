@@ -48,8 +48,8 @@ try:
 except ImportError:
 	numpy_available = False
 
-version = '3.74.0'
-COMMIT_DATE = '2026-12-27'
+version = '3.75.0'
+COMMIT_DATE = '2026-12-28'
 __version__ = version
 
 # --------------------------------
@@ -152,7 +152,12 @@ class Process(multiprocessing.Process):
 		end_with_parent()
 		show_any_text()
 		self.reader.close()
-		self.writer.send(self._target(*self._args))
+		result = self._target(*self._args)
+		try:
+			self.writer.send(result)
+		except BrokenPipeError:
+			# the main process is gone, which Python 3.6 and 3.7 cannot tell before this: nobody is left to read it
+			pass
 
 	def finish(self):
 		# in the main process: waits until the worker has ended, with its result, or None when it was killed or failed. A
@@ -170,21 +175,30 @@ class Process(multiprocessing.Process):
 		while self.is_alive():
 			self.join(1)
 
+# the open files of a run beside those of its workers: up to 12 were seen (Linux, Python 3.6, 3.11 and 3.14, fork and
+# fork server, with and without tee-logger's log files), and a few more for what the caller holds
+OTHER_OPEN_FILES = 16
+
 def allow_open_files(process_count):
 	# raises the soft limit on open files (ulimit -n: 1024 on most hosts, 256 on macOS) as far as this many workers need and
 	# the hard one lets it: three for each here (its pipe, and two of multiprocessing's own), and a few for everything else,
-	# also in a forked worker, which has copies of all of them. Not further: macOS refuses "unlimited"
+	# also in a forked worker, which has copies of all of them. Not further: macOS refuses "unlimited".
+	# Returns how many of them the limit then has room for
 	if resource is None:
-		return
+		return process_count
 	needed = 3 * process_count + 64
 	soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-	if soft == resource.RLIM_INFINITY or soft >= needed:
-		return
-	try:
-		resource.setrlimit(resource.RLIMIT_NOFILE, (needed if hard == resource.RLIM_INFINITY else min(needed, hard), hard))
-	except (OSError, ValueError):
-		# macOS allows no more than its kern.maxfilesperproc. Too many open files name themselves
-		pass
+	if soft != resource.RLIM_INFINITY and soft < needed:
+		try:
+			resource.setrlimit(resource.RLIMIT_NOFILE, (needed if hard == resource.RLIM_INFINITY else min(needed, hard), hard))
+		except (OSError, ValueError):
+			# macOS allows no more than its kern.maxfilesperproc
+			pass
+		soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+	if soft == resource.RLIM_INFINITY:
+		return process_count
+	# multiprocessing holds two of each worker's from Python 3.8 on, one before
+	return min(process_count, (soft - OTHER_OPEN_FILES) // (3 if sys.version_info >= (3, 8) else 2))
 
 def end_processes(processes):
 	# by SIGKILL, which no process can miss: Python drops a SIGTERM that a process gets right after it was forked
@@ -1424,6 +1438,15 @@ def dead_worker_errors(processes, file_count):
 			errors.extend([f"worker process exited with code {p.exitcode} before reporting results"] * file_count)
 	return errors
 
+def unchecked_files(scan, process_count, file_count):
+	# an error text for each file of the workers that check_run() had no room for, where an earlier run has left some: a
+	# --verify that has not read them does not know whether they are whole
+	errors = []
+	for counter, (existing, _, _) in enumerate(scan):
+		if counter >= process_count and existing:
+			errors.extend([f"not checked: no room for the process that reads the files of {worker_counter_name(counter)}"] * file_count)
+	return errors
+
 def total_failed_ops(result):
 	# layout write failures are failed ops too, under their layout key
 	return sum(len(errors) for errors in result.get('failedOps', {}).values())
@@ -2098,6 +2121,17 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		if fitting_count < process_count:
 			process_count = fitting_count
 			tl.teeerror(f"Reducing the number of processes to {process_count}")
+	# one that ran out of open files halfway through starting its workers ended in tracebacks, multiprocessing's own among them
+	fitting_count = allow_open_files(process_count)
+	if fitting_count < process_count:
+		fewest = 2 if 'simultaneous' in modes else 1
+		if fitting_count < fewest:
+			tl.teeerror(f"The limit on open files (ulimit -n) has no room for {fewest} process{'es' if fewest > 1 else ''}. "
+				"Nothing was written. Raise the hard limit (ulimit -Hn).")
+			sys.exit(1)
+		tl.teeerror(f"The limit on open files (ulimit -n) has room for {fitting_count} processes, not {process_count}: reducing the "
+			f"number of processes to {fitting_count}. Raise the hard limit (ulimit -Hn) for more.")
+		process_count = fitting_count
 	# the disk check needs the final process_count, but runs before the memory pause
 	needed, cow_extra, files = space(process_count)
 	warn_few_inodes(files, tl)
@@ -2112,7 +2146,6 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teelog(f"Exit now (press Ctrl+C) or iotest will continue anyway in {MEMORY_WARNING_PAUSE} seconds...",level='critical')
 		time.sleep(MEMORY_WARNING_PAUSE)
 		tl.teelog("Warning! Continuing anyway... ",level='warning')
-	allow_open_files(process_count)
 	# not before the pause: a run that is stopped there has written nothing, and the files are an earlier run's
 	largest_worker_run = process_count if any(mode in WORKER_FILE_MODES for mode in modes) else 0
 	return process_count, notes
@@ -2308,6 +2341,8 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 			if dead_errors:
 				add_key(keys, 'random', dead_errors, process_count, total_time, late)
 		else:
+			if mode == 'read' and checking:
+				dead_errors += unchecked_files(scan, process_count, file_count)
 			add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, total_time, late, working=len(results))
 	report_errors = []
 	writes_reports = not options.no_report and bool(keys)

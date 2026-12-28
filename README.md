@@ -98,7 +98,7 @@ SIGKILL leaves the files where they are. A later `read` or `write` run with the 
 - Start delay: each pass starts at a common time, far enough ahead for the workers to start, make their file content (timed by the generation benchmark) and allocate their read buffers; the `Read buffer alloc time` and `Process start delay` lines show the estimate.
 - Late starts: workers wait for a common start time. If some reach it late (for example, a slow start under heavy load), the report adds a line such as `Late starts:  3 of 36 workers, up to 0.0412 s late (sync figures include the delay)` and a warning is logged, even without `-v`. The returned result also carries them as `late_starts`.
 - Memory in place of a disk: where `-d` is on a tmpfs, or on an overlay mounted `volatile` (the root of some containers), on which fsync does nothing, the figures are those of memory. On Linux iotest warns; give a directory on the disks, for a container one mounted into it.
-- Many processes: each takes 3 of the open files that `ulimit -n` allows. iotest raises the soft limit as far as the run needs and the hard one lets it.
+- Many processes: each takes 3 of the open files that `ulimit -n` allows (2 before Python 3.8). iotest raises the soft limit as far as the run needs and the hard one lets it. Where that is not far enough, it runs as many processes as fit, as with too little memory, and says so in one line; where not even one fits (`simultaneous`: two), it exits 1 before anything is written.
 
 ### Per-operation timeline
 With `-tl/--timeline`, iotest also writes `<name>_ops.csv` (next to the other result files, in the first `-d` directory), one row per attempted operation, so you can see SSD cache exhaustion, throttling or stalls over time. It is off by default, and `-tl` writes it even with `-nr` or `-S`. Columns: `pass` (1-based index of the pass in this run; a simultaneous run is one pass), `mode` (the pass's mode; the three passes of a `meta` run all say `meta`), `op` (`write`, `read`, `move`, `stat`, `index`, `create` or `unlink`), `worker` (the worker's name, as used for its directory: `0000`, `0001`, ...), `file_index` (1-based), `start_s` (seconds from the pass's common start time to the operation's start, 6 decimals; for a failed operation, when the attempt began), `duration_s` (6 decimals, empty for a failed operation) and `error` (empty on success, the error text on failure). Rows are sorted by pass, then `start_s`. Workers that died before reporting have no rows. Throughput tuning attempts do not record it; the final tuning run does.
@@ -106,7 +106,7 @@ With `-tl/--timeline`, iotest also writes `<name>_ops.csv` (next to the other re
 Recording it does no I/O in the timed passes: each worker keeps its operations in compact arrays and hands them over after its last one. It costs about 30 to 50 bytes of memory per operation, on top of the 60 to 140 every run needs for its results, and the memory check counts both: `-pc 64 -fc 100000 meta` (19.2 million operations) is estimated at about 1.2 GB for its results and 0.8 GB more with `-tl`.
 
 ### JSON summary
-`--json` is meant for collecting runs from many hosts (for example launched with `mssh`). Top level: `tool`, `version`, `host`, `started` (local time with UTC offset), `options` (`file_size`, `file_count`, `process_count` as requested, `directories`, `modes`, `zeros`, `unique` (also `true` with `--verify`), `start_at`, `block_size` as requested or `null`, `verify`, `timeline`), `start_late_s` (seconds the synchronized first pass started after `--start_at`, `0.0` when on time, `null` without `--start_at` or when no timed pass ran, e.g. its layout pass failed), `results`, `failed_ops` and `report_errors`. `results` has one entry per result key (`write`, `read`, `random_write`, ..., and `layout` for a layout pass that failed, with `ops` 0 and `failed` the files it could not write), each with `ops`, `failed`, `first_error`, `process_count` (the count that ran, which the memory check can lower), `total_bytes`, `bytes_per_s_call`, `bytes_per_s_sync`, `io_time_pct`, `iops_call`, `iops_sync`, `latency_s` (`avg`, `median`, `p1`, `p99`, `p99_9`, `max`, in seconds; `null` when no op succeeded), `sync_estimated`, `late_workers` and `max_late_s`. Values that do not apply (bytes for `index`, for example) are `null`.
+`--json` is meant for collecting runs from many hosts (for example launched with `mssh`). Top level: `tool`, `version`, `host`, `started` (local time with UTC offset), `options` (`file_size`, `file_count`, `process_count` as requested, `directories`, `modes`, `zeros`, `unique` (also `true` with `--verify`), `start_at`, `block_size` as requested or `null`, `verify`, `timeline`), `start_late_s` (seconds the synchronized first pass started after `--start_at`, `0.0` when on time, `null` without `--start_at` or when no timed pass ran, e.g. its layout pass failed), `results`, `failed_ops` and `report_errors`. `results` has one entry per result key (`write`, `read`, `random_write`, ..., and `layout` for a layout pass that failed, with `ops` 0 and `failed` the files it could not write), each with `ops`, `failed`, `first_error`, `process_count` (the count that ran, which too little memory or too few open files can lower), `total_bytes`, `bytes_per_s_call`, `bytes_per_s_sync`, `io_time_pct`, `iops_call`, `iops_sync`, `latency_s` (`avg`, `median`, `p1`, `p99`, `p99_9`, `max`, in seconds; `null` when no op succeeded), `sync_estimated`, `late_workers` and `max_late_s`. Values that do not apply (bytes for `index`, for example) are `null`.
 
 ### Multi-host runs
 `--start_at EPOCH` makes every host begin its first timed pass at the same wall-clock instant (seconds since the Unix epoch, e.g. `$(date -d '+1 min' +%s)`), so the storage sees the combined load. Compute the time once, locally, and pass it to every host:
@@ -123,7 +123,7 @@ mssh node[1-8] "iotest -d /scratch/\$(hostname) --start_at $T -j /scratch/iotest
 
 ### Exit codes
 - `0`: the run completed and every operation succeeded.
-- `1`: at least one I/O operation failed (the report shows how many and the first error; a `--verify` mismatch counts as a failed read), the target does not have enough free space, or even one process (`simultaneous`: two) needs more memory than the machine or its limit has (nothing is written), throughput tuning could not reach its target, a layout pass could not write every file (the timed pass that reads them does not run; the failures count as failed `layout` ops), or a result file could not be written (the report is still printed).
+- `1`: at least one I/O operation failed (the report shows how many and the first error; a `--verify` mismatch counts as a failed read), the target does not have enough free space, or even one process (`simultaneous`: two) needs more memory than the machine or its limit has or more open files than `ulimit -n` allows (nothing is written), throughput tuning could not reach its target, a layout pass could not write every file (the timed pass that reads them does not run; the failures count as failed `layout` ops), or a result file could not be written (the report is still printed).
 - `2`: invalid arguments, e.g. `-fc 0` or an unparseable `-fs`.
 - `143`, `129`: [stopped](#stopping-a-run) by SIGTERM or SIGHUP.
 
@@ -206,6 +206,12 @@ options:
   -V, --version         show program's version number and exit
 ```
 
+## Upgrading to 3.75.0 from 3.74.0
+
+- A run with more processes than the limit on open files has room for runs as many as fit, with one line that says so (raise `ulimit -Hn` for more). It ended in tracebacks.
+- `--verify` with a `read` pass that comes first (not with `-rtpt`, which picks the number of processes itself): where too little memory or too few open files lower the number of processes, the files of those that do not run count as failed (`not checked: ...`), and iotest exits 1. With too little memory it exited 0, whatever was in them.
+- On Python 3.6 and 3.7, the processes of a run whose main process was killed (SIGKILL) end without a `BrokenPipeError` each.
+
 ## Upgrading to 3.74.0 from 3.73.0
 
 The options, test files, CSV columns, JSON fields and timeline are unchanged. What a script can notice:
@@ -220,7 +226,7 @@ The options, test files, CSV columns, JSON fields and timeline are unchanged. Wh
 What else changes:
 - `simultaneous` lays out files for its readers alone: half the time and space of that pass.
 - Where workers died (exit 1), the call bandwidth, call IOPS and `IO time %` are those of the workers that came back. With half of them dead the first two were twice too high, and `IO time %` half the true figure.
-- `Generation speed` reads higher than 3.73.0's on the same machine (about 1.5 times without numpy): test data is made faster. Do not compare the two.
+- `Generation speed` can read higher than 3.73.0's on the same machine (without numpy 1.0 to 1.35 times as high, by the medians on CentOS 7): test data is made faster. Do not compare the two.
 - On Linux 4.7 to 4.15 the last part of a file, if it does not fill 4 KiB, was read from memory: all of a smaller file. Now it leaves the page cache like the rest.
 - Runs that failed and now go well: about 500 processes and more with the usual soft `ulimit -n` of 1024 and a higher hard one; text that stdout cannot show, which is printed escaped (from Python 3.7); a machine with no thread left, where the run hung. There is no `Manager` process any more.
 - For code that imports iotest: `worker()`, `layout_worker()` and `benchmarkGenSpeed()` return their results and take no lists for them. `main()` and `run_iotest()` take and return the same.
