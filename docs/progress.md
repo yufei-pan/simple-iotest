@@ -14,7 +14,7 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 
 ### simple-iotest 3.75.0 (after 3.74.0)
 - **On ZFS the memory that ZFS keeps as a cache counts as used** (a deferred entry of docs/limitations.md): to be tried on a machine where it fills the memory first. State: not started. From: the review of 3.74.0, 2026-12-27, not asked.
-- **What the runs of 3.74.0 on CentOS 7 showed** (2026-12-27, not asked): under a hard limit of 1024 open files a run of more than about 330 processes ends in a traceback that names the limit: one line in its place. On Python 3.6 the processes of a run whose main process was killed (SIGKILL) print a `BrokenPipeError` each as they end; 3.73.0 printed nothing and left a process running for good. And README says that `Generation speed` reads about 1.5 times higher without numpy: there it was 1.0 to 1.35 times (medians). State: being mended on feat/375 (begun 2026-12-27).
+- **What the runs of 3.74.0 on CentOS 7 showed** (2026-12-27, not asked): under a hard limit of 1024 open files a run of more than about 330 processes ends in a traceback that names the limit: one line in its place. On Python 3.6 the processes of a run whose main process was killed (SIGKILL) print a `BrokenPipeError` each as they end; 3.73.0 printed nothing and left a process running for good. And README says that `Generation speed` reads about 1.5 times higher without numpy: there it was 1.0 to 1.35 times (medians). State: begun on feat/375 (2026-12-27), paused on chief's order.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. Today one, for 3.75.0 (its section above).
