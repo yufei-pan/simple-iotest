@@ -243,10 +243,11 @@ size                            4    {size}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="opens a file in the place of Linux's")
-@pytest.mark.parametrize("arcstats,zfs", [
-    (None, 0), (ARCSTATS.format(size=800000, smallest=300000), 500000), (ARCSTATS.format(size=7680, smallest=300000), 0), ("something else\n", 0)],
-    ids=["no ZFS", "a full cache", "an empty one", "not what it knows"])
-def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path, arcstats, zfs):
+@pytest.mark.parametrize("arcstats,zfs,lxc", [
+    (None, 0, False), (ARCSTATS.format(size=800000, smallest=300000), 500000, False), (ARCSTATS.format(size=7680, smallest=300000), 0, False),
+    ("something else\n", 0, False), (ARCSTATS.format(size=800000, smallest=300000), 0, True)],
+    ids=["no ZFS", "a full cache", "an empty one", "not what it knows", "an LXC container, which sees the cache of the whole host"])
+def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path, arcstats, zfs, lxc):
     # neither what is free without the caches, nor the swap that is there in all; and what ZFS can give back of its cache, which
     # Linux counts as used
     meminfo, arc = tmp_path / "meminfo", tmp_path / "arcstats"
@@ -254,6 +255,8 @@ def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path, arcstats, zfs):
     if arcstats is not None:
         arc.write_text(arcstats)
     fakes = {"/proc/meminfo": str(meminfo), "/proc/spl/kstat/zfs/arcstats": str(arc)}
+    # lxcfs is mounted on it there
+    monkeypatch.setattr(iotest_mod.os.path, "ismount", lambda path: lxc and path == "/proc/meminfo")
     monkeypatch.setattr(iotest_mod.sys, "platform", "linux")
     monkeypatch.setattr(iotest_mod, "open", lambda path: open(fakes.get(path, path)), raising=False)
     assert iotest_mod.read_meminfo() == (500 * 1024 + zfs, 700 * 1024)
@@ -276,7 +279,7 @@ def control_groups(iotest_mod, monkeypatch, tmp_path):
     """Makes this process's control groups: lines of its /proc/self/cgroup, mountinfo lines (their {point} is the folder below
     which the groups are) and {folder: {file: content}}; the host has 64 GiB of memory and 16 GiB of swap left. Returns the
     answer of available_memory()."""
-    def _groups(cgroup_lines, mount_lines, groups, root="/"):
+    def _groups(cgroup_lines, mount_lines, groups, root="/", lxc=False):
         for folder, files in groups.items():
             (tmp_path / folder).mkdir(parents=True, exist_ok=True)
             for name, content in files.items():
@@ -287,6 +290,7 @@ def control_groups(iotest_mod, monkeypatch, tmp_path):
         monkeypatch.setattr(iotest_mod, "open", lambda path, *a, **k: real_open(own if path == "/proc/self/cgroup" else path, *a, **k),
                             raising=False)
         monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (64 * GiB, 16 * GiB))
+        monkeypatch.setattr(iotest_mod, "in_lxc", lambda: lxc, raising=False)
         return iotest_mod.available_memory([line.format(point=tmp_path, root=root) for line in mount_lines])
 
     return _groups
@@ -305,6 +309,12 @@ def v1(limit, usage, memsw_limit=V1_NO_LIMIT, memsw_usage=0, cache=0):
 
 
 posix_paths = pytest.mark.skipif(sys.platform == "win32", reason="control groups are Linux's")
+
+
+@posix_paths
+def test_what_an_lxc_container_has_left_is_what_its_limit_leaves(control_groups):
+    # Proxmox sets it on a group above those that the container sees
+    assert control_groups(["0::/"], [V2_MOUNT], {"": v2("max", GiB)}, lxc=True) == (64 * GiB, 16 * GiB, True)
 
 
 @posix_paths

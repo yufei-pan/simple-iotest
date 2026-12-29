@@ -1660,6 +1660,11 @@ def mac_free_memory(vm_stat):
 	page_size = int(re.search(r'page size of (\d+) bytes', vm_stat).group(1))
 	return page_size * sum(map(int, re.findall(r'^(?:Pages free|Pages purgeable|File-backed pages):\s+(\d+)', vm_stat, re.MULTILINE)))
 
+def in_lxc():
+	# whether /proc/meminfo is an LXC container's own (lxcfs is mounted on it): what its limit leaves, which its control groups may
+	# not show (Proxmox sets it one above them). ZFS's figures are the whole host's there
+	return os.path.ismount('/proc/meminfo')
+
 def zfs_cache():
 	# what ZFS gives back of its own cache (the ARC) when others need memory: all but its smallest size. Linux counts it as used.
 	# With 3.1 GiB of 3.8 in it, 55 runs that took nearly all of that lost no process (ZFS 2.1, Linux 6.1, 2026-12-28)
@@ -1679,7 +1684,7 @@ def read_meminfo():
 			return mac_free_memory(vm_stat.stdout), 0
 		with open('/proc/meminfo') as f:
 			sizes = {name: int(size.split()[0]) * 1024 for name, _, size in (line.partition(':') for line in f)}
-		return sizes['MemAvailable'] + zfs_cache(), sizes['SwapFree']
+		return sizes['MemAvailable'] + (0 if in_lxc() else zfs_cache()), sizes['SwapFree']
 	except (OSError, subprocess.SubprocessError, AttributeError, KeyError):
 		return math.inf, 0
 
@@ -1729,7 +1734,7 @@ def available_memory(mountinfo_lines):
 	# (memory, swap, limited) for this run: the bytes that the host has left, or those that a control group leaves of its
 	# limit where they are fewer, and whether they are
 	memory, swap = read_meminfo()
-	limited = False
+	limited = in_lxc()
 	for folder in memory_cgroups(mountinfo_lines):
 		try:
 			with open(os.path.join(folder, 'memory.stat')) as f:
