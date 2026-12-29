@@ -30,12 +30,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: kernels wait for the disk there.
 - Approved: 2026-12-28, chief's decision C1767 (not the user's words). The user did not ask for it. Undo: "iotest refuses such a run".
 
-### A `read` that has to write its files runs fewer processes at first
-- Kind: deferred
-- What the operator sees: under the memory limit of a container or a batch job, on a Linux with the multi-generational LRU on, a `read` whose files are not all there runs fewer processes than it does once they are. In a container of 400 MB, the same command with `-fs 20m -fc 1 -pc 30` ran 7, 10 and 11 processes in a new directory, and 10, 11 and 11 after a `write` with those options, which had run 7. `process_count` in the JSON says how many ran. Way out: `write` first, then give each `read` a `-pc` of that run's `process_count` (7 ran every time).
-- Why: the read writes the files that are missing before it reads them, and those count against the limit while they wait for the disk, so each run finds more files there and has fewer to write.
-- Revisit when: 3.77.0: lay the files out in turns of as many as fit.
-
 ### With `--verify`, a run that just fits a memory limit can still lose a process
 - Kind: known limitation
 - What the operator sees: under the memory limit of a container or a batch job, on a Linux with the multi-generational LRU on, a run that writes with `--verify` can lose a process (exit code -9, exit 1), as every run that writes can in 3.75.0: in a container of 400 MB 6 of 20 runs with files of 20 MiB and 12 processes, and half of those with `-fs 100m -bs 1m -pc 8` (3.75.0: 5 of 20, and half). From 3.76.0 iotest says before it writes that this can happen, and which `-pc` avoids it. Way out: that `-pc`, for this run and for each read of its files.
