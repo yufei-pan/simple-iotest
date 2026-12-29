@@ -49,7 +49,7 @@ except ImportError:
 	numpy_available = False
 
 version = '3.76.0'
-COMMIT_DATE = '2026-12-28'
+COMMIT_DATE = '2026-12-29'
 __version__ = version
 
 # --------------------------------

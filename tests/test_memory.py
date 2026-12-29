@@ -869,6 +869,8 @@ def test_index_only_run_is_not_cut_for_buffers_it_never_holds(run_main, iotest_m
     (["comprehensive"], 0, 10.1, 3),
     # nothing is written: the margin of a fifth stays
     (["read"], 8, 9, 7),
+    # random over files that are there writes as well: no layout pass counts its writers
+    (["random"], 8, 10.1, 3),
 ])
 def test_who_writes_under_a_limit(run_main, work_dir, memory_left, bare_workers, modes, files_there, memory, process_count):
     if files_there:
