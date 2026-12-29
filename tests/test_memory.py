@@ -499,8 +499,11 @@ def test_a_file_that_does_not_fit_into_the_limit_is_said_and_lowers_nothing(run_
     assert [m[:22] for m in rec_tl.printed if "this Linux may kill" in m] == ["The files to write do "]
 
 
+@pytest.mark.parametrize("files_there", [0, 8])
 @pytest.mark.parametrize("kills_writers", [True, False])
-def test_a_lowered_count_says_that_the_files_count(run_main, memory_left, bare_workers, rec_tl, kills_writers):
+def test_a_lowered_count_says_that_the_files_count(run_main, memory_left, bare_workers, rec_tl, kills_writers, files_there):
+    if files_there:
+        run_main(["write"], process_count=files_there, file_size=MiB)
     memory_left(5 * MiB, limited=True, kills_writers=kills_writers)
     run_main(["write"], process_count=8, file_size=MiB, tl=rec_tl)
     total = next(m for m in rec_tl.printed if m.startswith("Estimated total memory usage: "))
@@ -863,7 +866,7 @@ def test_index_only_run_is_not_cut_for_buffers_it_never_holds(run_main, iotest_m
 
 
 @pytest.mark.parametrize("modes,files_there,memory,process_count", [
-    # the layout pass writes every file, in turns of 5, and lowers no count: 8 read
+    # the layout pass writes every file, in turns of 4, and lowers no count: 8 read
     (["read"], 0, 10.1, 8),
     # comprehensive writes too, and its files are not laid out before
     (["comprehensive"], 0, 10.1, 3),
@@ -911,13 +914,16 @@ def names(*counters):
 
 
 @pytest.mark.parametrize("memory,limited,block_size,turns", [
-    # a turn's workers hold a file each, and as much of it waits for the disk
-    (10.1, True, None, [names(0, 1, 2, 3, 4), names(5, 6, 7)]),
-    (16.1, True, None, [names(*range(8))]),
-    # no limit but the machine's
+    # a turn's workers hold a file each, and as much of it waits for the disk. The 8 readers take 9.6 MiB: more than
+    # 90 % of 10.1 MiB, so no turn takes more than they do
+    (10.1, True, None, [names(0, 1, 2, 3), names(4, 5, 6, 7)]),
+    # 90 % of the memory is more than the readers take: a turn is as large as fits into that
+    (16.1, True, None, [names(0, 1, 2, 3, 4, 5, 6), names(7)]),
+    (18, True, None, [names(*range(8))]),
+    # no limit but the machine's: a writer takes what a reader does, so all write at once
     (10.1, False, None, [names(*range(8))]),
     # the readers hold a block, the layout's workers a file (with -bs up to 16 MiB of it)
-    (5, False, 4096, [names(0, 1, 2, 3), names(4, 5, 6, 7)]),
+    (5, False, 4096, [names(0, 1, 2), names(3, 4, 5), names(6, 7)]),
 ])
 def test_a_layout_pass_writes_in_turns_of_as_many_as_fit(run_main, work_dir, memory_left, bare_workers, layout_turns, rec_tl, memory, limited,
                                                           block_size, turns):
@@ -946,7 +952,48 @@ def test_a_tuning_lays_out_in_turns(iotest_mod, work_dir, memory_left, bare_work
     options = iotest_mod.RunOptions(file_size=MiB, file_count=1, process_count=8, directories=str(work_dir), modes=["read"], zeros=True,
         no_report=True, benchmark_time=1)
     iotest_mod.tune_for_targets(options, rec_tl, None, 1)
-    assert layout_turns == [names(0, 1, 2, 3, 4), names(5, 6, 7)]
+    assert layout_turns == [names(0, 1, 2, 3), names(4, 5, 6, 7)]
+
+
+@pytest.mark.parametrize("memory,sleeps_expected,turn", [
+    # the 8 readers take 9.6 MiB, a layout of all 8 writers 16: a turn fits into 90 %, and nothing is warned of
+    (10.8, [], 4),
+    (11.2, [], 5),
+    # the readers alone are over 90 %: warned, and turns of as much as they take
+    (10.5, [15], 4),
+])
+def test_a_read_whose_layout_takes_turns_does_not_pause(run_main, work_dir, memory_left, bare_workers, layout_turns, rec_tl, memory,
+                                                        sleeps_expected, turn):
+    sleeps = memory_left(memory * MiB, limited=True, kills_writers=True)
+    run_main(["read"], process_count=8, file_size=MiB, tl=rec_tl)
+    assert sleeps == sleeps_expected and len(layout_turns[0]) == turn
+    if sleeps_expected:
+        assert "Estimated total memory usage: 9.60 MiB" in rec_tl.printed
+
+
+def test_a_read_that_cannot_lay_out_is_refused(run_main, work_dir, memory_left, bare_workers, rec_tl):
+    # a reader holds a block, but no writer of the layout (16 MiB of the file) fits
+    memory_left(8 * MiB, limited=True)
+    with pytest.raises(SystemExit):
+        run_main(["read"], process_count=4, file_size=32 * MiB, block_size=4096, tl=rec_tl)
+    assert any(m.startswith("Not even 1 process would fit into what that limit leaves.") for m in rec_tl.printed)
+
+
+def test_a_read_with_its_files_there_is_not_refused(run_main, work_dir, memory_left, bare_workers, rec_tl):
+    # a writer of the layout would hold the whole file of 8 MiB, which 2 MiB have no room for: nothing is laid out
+    run_main(["write"], process_count=4, file_size=8 * MiB)
+    memory_left(2 * MiB, limited=True)
+    assert run_main(["read"], process_count=4, file_size=8 * MiB, block_size=MiB, tl=rec_tl)["process_count"] == 1
+
+
+def test_where_no_file_fits_the_layout_writes_all_at_once(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, layout_turns, rec_tl):
+    # a file of 1 MiB does not fit beside its writer into 0.55 MiB. In turns all 8 would run, and each file more is one that
+    # can lose its writer
+    monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
+    memory_left(0.55 * MiB, limited=True, kills_writers=True)
+    assert run_main(["read"], process_count=8, file_size=MiB, block_size=4096, tl=rec_tl)["process_count"] == 6
+    assert layout_turns == [names(*range(6))]
+    assert [m[:22] for m in rec_tl.printed if "this Linux may kill" in m] == ["The files to write do "]
 
 
 def test_a_file_that_does_not_fit_keeps_the_processes_whose_files_are_there(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers,

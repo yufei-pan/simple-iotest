@@ -1318,7 +1318,7 @@ def run_layout(file_count, file_size, directories, run_id, workers,
 	# writes what the next pass reads and does not find, untimed (layout_worker()), for these workers (their
 	# numbers), at_a_time of them in each turn (None: all): the plain workers' files, or a simultaneous run's with its run_id.
 	# Returns an error text per file that could not be written
-	at_a_time = min(at_a_time or len(workers), len(workers))
+	at_a_time = at_a_time or len(workers)
 	in_turns = f", {at_a_time} at a time" if at_a_time < len(workers) else ""
 	tl.teeprint(f"Layout pass, not timed: writing the files to read that are missing or of another size ({len(workers)} workers{in_turns})...")
 	layout_start = time.perf_counter()
@@ -2153,8 +2153,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		return max(count * worker_needs(pass_modes), count * worker_needs(pass_modes, margin=1) + unwritten)
 
 	def memory_needed(count, at_a_time=1):
-		# by the pass that takes the most. Of a layout pass, which can start its workers in turns, one has to fit
-		turn = min(laying_out(count), at_a_time)
+		# by the pass that takes the most. Of a layout pass, which can start its workers in turns, a turn has to fit
+		turn = min(laying_out(count), max(at_a_time, smallest_turn))
 		return taken_once + max(pass_needs(count, modes, writing(count)), pass_needs(turn, [*modes, 'layout'], turn)) + files_in_memory(count)
 
 	def fitting():
@@ -2165,6 +2165,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	taken_once = shared_memory()
 	# simultaneous mode keeps a writer and a reader
 	fewest = 2 if 'simultaneous' in modes else 1
+	smallest_turn = 1
 	# the files that wait for the disk count against a group's limit, but not those that never do, nor ZFS's
 	waits_in_group = limited and limit_kills_writers() and not all(is_on(d, (*MEMORY_FILESYSTEMS, 'zfs'), mountinfo) for d in directories)
 	if waits_in_group and memory_needed(fewest) > memory + swap:
@@ -2172,6 +2173,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		waits_in_group = False
 		# said only where the files are what does not fit: without them the run does
 		if memory_needed(fewest) <= memory + swap:
+			# in turns more processes would run, each with a file that can lose its writer: a layout counts, and writes, as one turn
+			smallest_turn = process_count
 			tl.teeerror("The files to write do not fit into the memory limit of this container or batch job, and this Linux may kill a process "
 				"(exit code -9) sooner than it waits for the disk. Give a higher limit or a smaller -fs.")
 	if options.verify:
@@ -2188,8 +2191,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
 		tl.teeerror(f"Physical available memory: {format_bytes(memory)}B{of_what}")
 		tl.teeerror(f"Swap available memory: {format_bytes(swap)}B")
-		counted = writing(process_count) or memory_needed(process_count) > memory_needed(process_count, at_a_time=0)
-		with_files = ' (the files being written count under this limit)' if waits_in_group and counted else ''
+		with_files = ' (the files being written count under this limit)' if waits_in_group and (writing(process_count) or laying_out(process_count)) else ''
 		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B{with_files}")
 		# refused is only what cannot go well: what is in use now may make room (macOS swaps), but not beyond the whole machine, or
 		# a limit. Nor for test files that stay in memory: they are no process's, so the OOM killer would end others for them
@@ -2222,13 +2224,14 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	warn_few_inodes(files, tl)
 	if not check_free_space(needed, tl, mountinfo, cow_extra):
 		sys.exit(1)
-	# a layout pass that does not fit as a whole starts its workers in turns
-	at_a_time = next((count for count in range(process_count, 1, -1) if memory_needed(process_count, count) <= memory + swap), 1)
-	if memory_needed(process_count, at_a_time) > memory * 0.9:
+	# a layout pass takes turns of as many workers as fit into what the run needs anyway, or into the 90 % that warns of nothing
+	room = max(memory_needed(process_count), memory * 0.9)
+	at_a_time = next((count for count in range(process_count, 1, -1) if memory_needed(process_count, count) <= room), 1)
+	if memory_needed(process_count) > memory * 0.9:
 		tl.teeerror("Estimated total memory usage is more than 90% of the total non swap available memory.")
 		tl.teeerror("You may want to reduce the file size or the number of processes.")
 		tl.teeerror(f"Available memory: {format_bytes(memory)}B{of_what}")
-		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count, at_a_time))}B")
+		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
 		tl.teelog("If continuing, iotest will likely put very heavy pressure on swap memory and may lead to system crash.",level='critical')
 		tl.teelog(f"Exit now (press Ctrl+C) or iotest will continue anyway in {MEMORY_WARNING_PAUSE} seconds...",level='critical')
 		time.sleep(MEMORY_WARNING_PAUSE)
