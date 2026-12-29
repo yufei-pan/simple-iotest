@@ -494,6 +494,14 @@ def test_a_file_that_does_not_fit_into_the_limit_is_said_and_lowers_nothing(run_
     assert any(m.startswith("The files to write do not fit into the memory limit") for m in rec_tl.printed)
 
 
+@pytest.mark.parametrize("kills_writers", [True, False])
+def test_a_lowered_count_says_that_the_files_count(run_main, memory_left, bare_workers, rec_tl, kills_writers):
+    memory_left(5 * MiB, limited=True, kills_writers=kills_writers)
+    run_main(["write"], process_count=8, file_size=MiB, tl=rec_tl)
+    total = next(m for m in rec_tl.printed if m.startswith("Estimated total memory usage: "))
+    assert total.endswith(" (the files being written count under this limit)") is kills_writers
+
+
 def test_a_run_that_does_not_fit_without_its_files_says_nothing_about_them(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl):
     # a file of 1 MiB under a limit of 64 MB on Python 3.14: what a run takes once is more than it leaves, not the file
     memory_left(30 * MiB, limited=True, kills_writers=True)

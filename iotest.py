@@ -2165,7 +2165,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
 		tl.teeerror(f"Physical available memory: {format_bytes(memory)}B{of_what}")
 		tl.teeerror(f"Swap available memory: {format_bytes(swap)}B")
-		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
+		with_files = ' (the files being written count under this limit)' if waits_in_group and unwritten(process_count) else ''
+		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B{with_files}")
 		# refused is only what cannot go well: what is in use now may make room (macOS swaps), but not beyond the whole machine, or
 		# a limit. Nor for test files that stay in memory: they are no process's, so the OOM killer would end others for them
 		files = files_in_memory(fewest)
