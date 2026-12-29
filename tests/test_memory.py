@@ -962,13 +962,24 @@ def test_a_tuning_lays_out_in_turns(iotest_mod, work_dir, memory_left, bare_work
     # the readers alone are over 90 %: warned, and turns of as much as they take
     (10.5, [15], 4),
 ])
-def test_a_read_whose_layout_takes_turns_does_not_pause(run_main, work_dir, memory_left, bare_workers, layout_turns, rec_tl, memory,
-                                                        sleeps_expected, turn):
+def test_the_turns_of_a_layout_add_no_pause(run_main, work_dir, memory_left, bare_workers, layout_turns, rec_tl, memory,
+                                            sleeps_expected, turn):
     sleeps = memory_left(memory * MiB, limited=True, kills_writers=True)
     run_main(["read"], process_count=8, file_size=MiB, tl=rec_tl)
     assert sleeps == sleeps_expected and len(layout_turns[0]) == turn
     if sleeps_expected:
         assert "Estimated total memory usage: 9.60 MiB" in rec_tl.printed
+
+
+@pytest.mark.parametrize("files_there", [0, 5, 8])
+def test_a_lowered_count_of_a_read_says_nothing_of_files(run_main, memory_left, bare_workers, rec_tl, files_there):
+    # 8 readers hold 9.6 MiB, whether their files are there or not: the turns of the layout take less, so no file counts in that figure
+    if files_there:
+        run_main(["write"], process_count=files_there, file_size=MiB)
+    memory_left(5 * MiB, limited=True, kills_writers=True)
+    result = run_main(["read"], process_count=8, file_size=MiB, tl=rec_tl)
+    assert result["process_count"] == 4
+    assert "Estimated total memory usage: 9.60 MiB" in rec_tl.printed
 
 
 def test_a_read_that_cannot_lay_out_is_refused(run_main, work_dir, memory_left, bare_workers, rec_tl):
@@ -1004,5 +1015,3 @@ def test_a_file_that_does_not_fit_keeps_the_processes_whose_files_are_there(run_
     memory_left(0.9 * MiB, limited=True, kills_writers=True)
     assert run_main(["read"], process_count=8, file_size=MiB, block_size=4096, tl=rec_tl)["process_count"] == 2
     assert layout_turns == []
-    total = next(m for m in rec_tl.printed if m.startswith("Estimated total memory usage: "))
-    assert total.endswith(" (the files being written count under this limit)")
