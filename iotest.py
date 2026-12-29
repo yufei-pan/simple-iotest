@@ -1630,7 +1630,7 @@ MEMORY_MARGIN = 1.2
 # so much of the files being written waits in memory for the disk at the most, where limit_kills_writers(): in containers of
 # 500 MB to 4 GB, 4 to 12 dd of 3.6 to 5 GB together were killed below 1.5 GB and not from there on (Linux 7.0 and 7.3,
 # disks of 0.1 to 2 GB/s, 2026-12-28)
-MOST_UNWRITTEN = 2**31
+MOST_UNWRITTEN = 1500 * 10**6
 
 def limit_kills_writers():
 	# whether Linux, at a control group's limit, kills a process sooner than it waits until the disk has what was written,

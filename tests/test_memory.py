@@ -476,6 +476,16 @@ def test_no_more_of_the_files_waits_than_linux_lets(run_main, iotest_mod, monkey
     assert not any("files to write" in m for m in rec_tl.printed)
 
 
+def test_no_more_than_a_gigabyte_and_a_half_of_the_files_counts(iotest_mod, work_dir, monkeypatch, memory_left, bare_workers, rec_tl):
+    # nothing was killed from 1.5 GB of files on: with 2 GiB counted, one of these eight processes was started
+    memory_left(1800 * MiB, limited=True, kills_writers=True)
+    # 8 GiB of files that are never written
+    monkeypatch.setattr(iotest_mod, "check_free_space", lambda *args: True)
+    options = iotest_mod.RunOptions(file_size=GiB, file_count=1, process_count=8, directories=str(work_dir), modes=["write"], block_size=MiB,
+        zeros=True)
+    assert iotest_mod.check_run(options, rec_tl, iotest_mod.scan_run_files(options))[0] == 8
+
+
 def test_a_file_that_does_not_fit_into_the_limit_is_said_and_lowers_nothing(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl):
     # a container of 200 MB lost its only writer of a file of 300 MB in 9 of 10 runs, and one of four in 6 of 10
     monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
