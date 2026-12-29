@@ -505,14 +505,14 @@ def test_a_lowered_count_says_that_the_files_count(run_main, memory_left, bare_w
     assert total.endswith(" (the files being written count under this limit)") is kills_writers
 
 
-@pytest.mark.parametrize("verify,said", [(False, ""), (True, " (counted as the run that wrote the files)")])
-def test_a_lowered_count_of_a_read_says_nothing_of_files_being_written(run_main, memory_left, bare_workers, rec_tl, verify, said):
-    # eight readers of files that are there; of two that are there a verified read counts the rest as the run that wrote them
+@pytest.mark.parametrize("verify", [False, True])
+def test_a_lowered_count_of_a_read_says_nothing_of_files_being_written(run_main, memory_left, bare_workers, rec_tl, verify):
+    # all are there; a verified read writes none that is not
     run_main(["write"], process_count=2 if verify else 8, file_size=MiB, verify=verify)
     memory_left(5 * MiB, limited=True, kills_writers=True)
     run_main(["read"], process_count=8, file_size=MiB, verify=verify, tl=rec_tl)
     total = next(m for m in rec_tl.printed if m.startswith("Estimated total memory usage: "))
-    assert total.endswith("B" + said)
+    assert total.endswith("B")
 
 
 def test_a_verified_read_of_files_that_are_gone_says_nothing_of_files_to_write(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl):

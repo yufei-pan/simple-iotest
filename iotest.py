@@ -414,13 +414,14 @@ class CrcTrailer:
 class FileContent:
 	# what a worker writes, reused for all its files: the whole file, or with -bs its chunk pool (content_size()).
 	# Made on first use, or by prepare() before the start barrier; a read worker never holds it
-	def __init__(self, file_size, zeros, unique, stamp_id, block_size=None, verify=False):
+	def __init__(self, file_size, zeros, unique, stamp_id, block_size=None, verify=False, process_count=0):
 		self.file_size = file_size
 		self.zeros = zeros
 		self.unique = unique
 		self.stamp_id = stamp_id
 		self.block_size = block_size
 		self.verify = verify
+		self.process_count = process_count
 		self.content = None
 
 	def prepare(self):
@@ -431,11 +432,13 @@ class FileContent:
 		self.prepare()
 		stamp = None
 		seal = None
+		# the upper half of the tags' file number, 0 until 3.75.0, says how many processes the run has (written_by())
+		file_index = index + (self.process_count << 32)
 		if self.unique and self.block_size:
 			# the pool is reused for every chunk, so each one is stamped as it goes out, inside the timed write
-			stamp = functools.partial(stamp_chunk, worker_id=self.stamp_id, file_index=index)
+			stamp = functools.partial(stamp_chunk, worker_id=self.stamp_id, file_index=file_index)
 		elif self.unique:
-			stamp_unique(self.content, self.stamp_id, index)
+			stamp_unique(self.content, self.stamp_id, file_index)
 		# the CRC covers the stamps, so it comes after them: per chunk inside the timed write, or here before it
 		if self.verify and self.block_size:
 			seal = CrcTrailer(self.file_size).seal
@@ -924,7 +927,7 @@ def wait_for_barrier(start_time):
 # the verbose per-op line's word for each op
 OP_VERBS = {'write': 'Wrote', 'read': 'Read', 'index': 'Indexed', 'create': 'Create', 'stat': 'Stat', 'unlink': 'Unlink'}
 
-def worker(file_count, file_size, directory, mode, counter, quiet, zeros, thread_start_time, unique=False, progress_to_stderr=False, timeline=False, block_size=None, verify=False, simultaneous_run_id=None):
+def worker(file_count, file_size, directory, mode, counter, quiet, zeros, thread_start_time, unique=False, progress_to_stderr=False, timeline=False, block_size=None, verify=False, simultaneous_run_id=None, process_count=0):
 	# every timed pass's worker; with simultaneous_run_id, a simultaneous pass's writer or reader (mode write or
 	# read) on its own files in that run's tree. The ops append to a list as they go; it becomes one compact
 	# record after the last. Returns that record, by how much the worker started late (None on time) and with timeline
@@ -938,7 +941,7 @@ def worker(file_count, file_size, directory, mode, counter, quiet, zeros, thread
 	log = functools.partial(worker_color_log, int_to_color(os.getpid()), quiet=quiet)
 	log(f'Worker {counter} scheduled to start at {thread_start_time-time.perf_counter():.4f} later in {mode} mode.')
 	writes = mode in ('write', 'random', 'comprehensive')
-	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify)
+	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify, process_count)
 	if writes:
 		# make it now, before the start barrier, not in the timed window
 		content.prepare()
@@ -1086,6 +1089,27 @@ def scan_worker_files(directories, process_count, file_count, file_size):
 			missing += not size
 		scan.append((existing, wrong, missing))
 	return scan
+
+def written_by(directories, file_count, scan):
+	# how many workers were given files: as many as the run had that wrote those of the last worker that has any, which their
+	# first tag says (FileContent.write()); a later write of more would have written them too. 0 where it does not: files of
+	# 3.75.0 and older, or without the tags of -u, or none
+	last, path = 0, ''
+	for number, ((directory, counter_name), (existing, _, _)) in enumerate(zip(worker_dirs(directories, len(scan)), scan), 1):
+		if existing:
+			last, path = number, worker_file_path(directory, counter_name, 0, file_count)
+	if not existing_size(path):
+		return 0
+	try:
+		with open(path, 'rb', buffering=0) as f:
+			disable_os_cache(f.fileno())
+			start = int.from_bytes(f.read(16), 'little')
+	except OSError:
+		return 0
+	# file 0 in the lower half, then the count, then block 0
+	count = start >> 32 if start < 2**64 and start % 2**32 == 0 else 0
+	# a damaged one takes no file that is there out of the check, itself among them
+	return count and max(count, last)
 
 FREE_SPACE_MARGIN = 0.95
 
@@ -1291,11 +1315,11 @@ def data_paths(directory, counter, role, simultaneous_run_id=None):
 	work_dir = simultaneous_worker_dir(directory, simultaneous_run_id, counter)
 	return work_dir, functools.partial(simultaneous_file_path, work_dir, role)
 
-def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zeros, unique=False, block_size=None, verify=False):
+def layout_worker(file_count, file_size, directory, run_id, counter, quiet, zeros, unique=False, block_size=None, verify=False, process_count=0):
 	# writes the files the next pass reads that are missing or of another size, before its clock starts, and leaves the
 	# others as they are: a plain worker's, or with run_id a simultaneous run's read files. Returns an error text for each
 	# that it could not write
-	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify)
+	content = FileContent(file_size, zeros, unique, new_stamp_id(), block_size, verify, process_count)
 	work_dir, file_path = data_paths(directory, counter, 'read', run_id)
 	failures = []
 	with WorkFolder(directory, work_dir, make=True) as folder:
@@ -1314,14 +1338,14 @@ def cleanup_simultaneous_tree(directories, run_id):
 		shutil.rmtree(simultaneous_tree(base, run_id), ignore_errors=True)
 
 def run_layout(file_count, file_size, directories, run_id, workers,
-		quiet, zeros, tl, unique=False, block_size=None, verify=False):
+		quiet, zeros, tl, unique=False, block_size=None, verify=False, process_count=0):
 	# writes what the next pass reads and does not find, untimed (layout_worker()), for these workers (their
-	# numbers): the plain workers' files, or a simultaneous run's with its run_id. Returns an error text per file
-	# that could not be written
+	# numbers) of a run with process_count: the plain workers' files, or a simultaneous run's with its run_id. Returns an
+	# error text per file that could not be written
 	tl.teeprint(f"Layout pass, not timed: writing the files to read that are missing or of another size ({len(workers)} workers)...")
 	layout_start = time.perf_counter()
 	processes = [Process(target=layout_worker, args=(file_count, file_size, directories[counter % len(directories)], run_id,
-		worker_counter_name(counter), quiet, zeros, unique, block_size, verify)) for counter in workers]
+		worker_counter_name(counter), quiet, zeros, unique, block_size, verify, process_count)) for counter in workers]
 	run_processes(processes)
 	# a worker that died (a MemoryError making its content, a directory it cannot create, ...) reported nothing, so all
 	# its files count as failed
@@ -1438,12 +1462,12 @@ def dead_worker_errors(processes, file_count):
 			errors.extend([f"worker process exited with code {p.exitcode} before reporting results"] * file_count)
 	return errors
 
-def unchecked_files(scan, process_count, file_count):
-	# an error text for each file of the workers that check_run() had no room for, where an earlier run has left some: a
-	# --verify that has not read them does not know whether they are whole
+def unchecked_files(scan, process_count, file_count, written):
+	# an error text for each file of the workers that check_run() had no room for, where an earlier run has left some, or has
+	# written some (written_by()): a --verify that has not read them does not know whether they are whole
 	errors = []
 	for counter, (existing, _, _) in enumerate(scan):
-		if counter >= process_count and existing:
+		if counter >= process_count and (existing or counter < written):
 			errors.extend([f"not checked: no room for the process that reads the files of {worker_counter_name(counter)}"] * file_count)
 	return errors
 
@@ -2080,7 +2104,7 @@ def scan_run_files(options):
 
 def verifies_first(options):
 	# --verify asks whether the files an earlier run wrote are still there and whole: until a pass of this run has written
-	# them, a read reports one that is not, and nothing is written in its place (nor is room for it needed)
+	# them, a read reports one that is not, and nothing is written in its place (nor is room or memory for it needed)
 	return options.verify and next((mode for mode in options.modes if mode in ('write', 'read', 'random', 'comprehensive')), None) == 'read'
 
 def check_run(options, tl, scan, write_count=None, tuning=False):
@@ -2119,8 +2143,6 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	checks = verifies_first(options)
 	if checks:
 		scan = [(existing, 0, 0) for existing, _, _ in scan]
-	# the workers up to the last one that has files
-	written = max((count for count, (existing, _, _) in enumerate(scan, 1) if existing), default=0)
 	block_size = effective_block_size(options.block_size, file_size)
 	worker_needs = functools.partial(memory_per_process, buffer_size=content_size(file_size, block_size), file_count=file_count,
 		timeline=options.timeline, read_size=block_size or file_size)
@@ -2134,10 +2156,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		return space_needed(modes, file_size, file_count, count, directories, *split(count), mountinfo, scan)
 
 	def laying_out(count):
-		# a layout pass has only the workers whose files are not there. A --verify that only reads writes nothing; more processes than
-		# have files count as the run that wrote them, which had room for no more: they would find none
-		if checks:
-			return count if count > written else 0
+		# a layout pass has only the workers whose files are not there
 		return sum(1 for _, wrong, _ in scan[:count] if wrong)
 
 	def workers_need(count, margin=MEMORY_MARGIN):
@@ -2159,7 +2178,10 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		if waits_in_group:
 			# in the place of the margin
 			needed = max(needed, workers_need(count, margin=1) + unwritten(count))
-		return shared_memory() + needed + files_in_memory(count)
+		# what a run takes once, but not for a --verify: with one process fewer than in 3.75.0 it would pass over the last of its
+		# files, which do not say how many there were (written_by()). 51 such reads by 11 processes in a container of 400 MB lost
+		# none (Python 3.14, 2026-12-28)
+		return (0 if checks else shared_memory()) + needed + files_in_memory(count)
 
 	memory, swap, limited = available_memory(mountinfo)
 	# simultaneous mode keeps a writer and a reader
@@ -2170,7 +2192,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		# fewer processes do not help then: a single writer was killed as often as three or four
 		waits_in_group = False
 		# said only where the files are what does not fit: without them the run does
-		if not checks and memory_needed(fewest) <= memory + swap:
+		if memory_needed(fewest) <= memory + swap:
 			tl.teeerror("The files to write do not fit into the memory limit of this container or batch job, and this Linux may kill a process "
 				"(exit code -9) sooner than it waits for the disk. Give a higher limit or a smaller -fs.")
 	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
@@ -2178,8 +2200,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
 		tl.teeerror(f"Physical available memory: {format_bytes(memory)}B{of_what}")
 		tl.teeerror(f"Swap available memory: {format_bytes(swap)}B")
-		with_files = '' if not (waits_in_group and unwritten(process_count)) else (
-			' (counted as the run that wrote the files)' if checks else ' (the files being written count under this limit)')
+		with_files = ' (the files being written count under this limit)' if waits_in_group and unwritten(process_count) else ''
 		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B{with_files}")
 		# refused is only what cannot go well: what is in use now may make room (macOS swaps), but not beyond the whole machine, or
 		# a limit. Nor for test files that stay in memory: they are no process's, so the OOM killer would end others for them
@@ -2281,6 +2302,12 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
 	missing = [counter for counter, (_, wrong, _) in enumerate(scan[:process_count]) if wrong]
 	checking = verifies_first(options)
+	# a --verify looks for no files that the run which wrote had no process for
+	written = written_by(directories, file_count, scan) if checking else 0
+	checked = min(process_count, written or process_count)
+	if checking and checked < options.process_count:
+		why = f"the run that wrote them had {written}" if checked == written else "there is no room for more"
+		tl.teeerror(f"--verify looks for the files of {checked} of {options.process_count} processes: {why}.")
 	# (pass, mode, its workers' records) of each pass; None each without --timeline
 	timeline_passes = []
 	pass_index = 0
@@ -2339,7 +2366,7 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 		# several fail), when a file it reads could not be written. The report, the JSON and the report files show
 		# them, the run exits 1, and the pass is skipped. The layout's writes are not timed: it has no times
 		failures = run_layout(file_count, file_size, directories, run_id, workers, quiet, zeros, tl, unique,
-			block_size, verify)
+			block_size, verify, process_count)
 		if failures:
 			add_key(keys, 'layout', failures, len(workers), planned_ops=file_count * len(workers))
 		return not failures
@@ -2356,7 +2383,7 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 			thread_start_time = shared_clock() + processStartDelay
 		processes = {role: [Process(target=worker, args=(file_count, file_size, directories[counter % len(directories)], role,
 			worker_counter_name(counter), quiet, zeros, thread_start_time, unique, json_to_stdout, options.timeline, block_size,
-			verify, run_id)) for counter in range(count)] for role, count in roles.items()}
+			verify, run_id, process_count)) for counter in range(count)] for role, count in roles.items()}
 		run_processes(list(itertools.chain(*processes.values())))
 		came_back = {}
 		all_late, timelines = [], []
@@ -2399,7 +2426,8 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 					to_the_end(cleanup_simultaneous_tree, directories, run_id)
 					tl.teeprint("Simultaneous mode: cleaned up temporary files.")
 			continue
-		results, dead_errors, late = run_pass(mode, {mode: process_count})[mode]
+		workers = checked if mode == 'read' and checking else process_count
+		results, dead_errors, late = run_pass(mode, {mode: workers})[mode]
 		total_time = pass_time(results)
 		if mode == 'comprehensive':
 			# a worker's record holds each file's write, move, stat and read in turn
@@ -2418,8 +2446,8 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 				add_key(keys, 'random', dead_errors, process_count, total_time, late)
 		else:
 			if mode == 'read' and checking:
-				dead_errors += unchecked_files(scan, process_count, file_count)
-			add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), process_count, total_time, late, working=len(results))
+				dead_errors += unchecked_files(scan, process_count, file_count, written)
+			add_key(keys, mode, itertools.chain(result_samples(results), dead_errors), workers, total_time, late, working=len(results))
 	report_errors = []
 	writes_reports = not options.no_report and bool(keys)
 	# an explicit --timeline is written also with -nr (and -S), like --json

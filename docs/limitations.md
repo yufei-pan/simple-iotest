@@ -32,12 +32,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A `read` that has to write its files runs fewer processes at first
 - Kind: deferred
-- What the operator sees: under the memory limit of a container or a batch job, on a Linux with the multi-generational LRU on, a `read` whose files are not all there runs fewer processes than it does once they are. In a container of 400 MB, the same command with `-fs 20m -fc 1 -pc 30` ran 7, 10 and 11 processes in a new directory, and 10, 11 and 11 after a `write` with those options, which had run 7. `process_count` in the JSON says how many ran. Way out: `write` first, then give each `read` a `-pc` of that run's `process_count` (7 ran every time).
+- What the operator sees: under the memory limit of a container or a batch job, on a Linux with the multi-generational LRU on, a `read` whose files are not all there runs fewer processes than it does once they are. In a container of 400 MB, the same command with `-fs 20m -fc 1 -pc 30` ran 7, 10 and 11 processes in a new directory, and 10, 11 and 11 after a `write` with those options, which had run 7. `process_count` in the JSON says how many ran. Where the `write` had `--verify` and such a `read` has not, a later `--verify read` finds files that the first `read` wrote without a checksum: `CRC-32 mismatch`, exit 1, and nothing is damaged (3.75.0 exited 1 there only when the plain `read` happened to have room for one process more). Way out: `write` first, then give each `read` a `-pc` of that run's `process_count` (7 ran every time), and `--verify` to all or none.
 - Why: the read writes the files that are missing before it reads them, and those count against the limit while they wait for the disk, so each run finds more files there and has fewer to write.
-- Revisit when: 3.77.0: lay the files out in turns of as many as fit.
-
-### `--verify random` and then `--verify read` can count files that were never written
-- Kind: deferred
-- What the operator sees: under a memory limit that has not room for all of `-pc`, `--verify random` and then `--verify read` with the same options ends with files `missing` and exit 1: a process that reads takes less memory than one that writes and reads at random, so more of them run and look for files that the first run had none of (at 400 MB 4 or 5 wrote and 7 read; 3.75.0: 6 and 11). Way out: give the read a `-pc` of the first run's `process_count`.
-- Why: nothing on the disk says how many processes wrote. To count such a read as the random run would hide the files of a last worker that are really gone.
-- Revisit when: 3.77.0.
+- Revisit when: 3.77.0: lay the files out in turns of as many as fit, and with a checksum beside files that have one.
