@@ -32,6 +32,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A `read` that has to write its files runs fewer processes at first
 - Kind: deferred
-- What the operator sees: under the memory limit of a container or a batch job, on a Linux with the multi-generational LRU on, a `read` whose files are not all there runs fewer processes than it does once they are. In a container of 400 MB, the same command with `-fs 20m -fc 1 -pc 30` ran 7, 10 and 11 processes in a new directory, and 10, 11 and 11 after a `write` with those options, which had run 7. `process_count` in the JSON says how many ran. Where the `write` had `--verify` and such a `read` has not, a later `--verify read` finds files that the first `read` wrote without a checksum: `CRC-32 mismatch`, exit 1, and nothing is damaged (3.75.0 exited 1 there only when the plain `read` happened to have room for one process more). Way out: `write` first, then give each `read` a `-pc` of that run's `process_count` (7 ran every time), and `--verify` to all or none.
+- What the operator sees: under the memory limit of a container or a batch job, on a Linux with the multi-generational LRU on, a `read` whose files are not all there runs fewer processes than it does once they are. In a container of 400 MB, the same command with `-fs 20m -fc 1 -pc 30` ran 7, 10 and 11 processes in a new directory, and 10, 11 and 11 after a `write` with those options, which had run 7. `process_count` in the JSON says how many ran. Way out: `write` first, then give each `read` a `-pc` of that run's `process_count` (7 ran every time).
 - Why: the read writes the files that are missing before it reads them, and those count against the limit while they wait for the disk, so each run finds more files there and has fewer to write.
-- Revisit when: 3.77.0: lay the files out in turns of as many as fit, and with a checksum beside files that have one.
+- Revisit when: 3.77.0: lay the files out in turns of as many as fit.
+
+### After a tuned write that memory held back, `--verify read` can count files that were never written
+- Kind: deferred
+- What the operator sees: under a memory limit that has not room for all of `-pc`, a `write` with `--verify` and `-wtpt` and then `--verify read` with the same options ends with files `missing` and exit 1 (4 in a container of 400 MB; 3.75.0: 1). Nothing is lost. Way out: give the read a `-pc` of the most processes that the tuning ran.
+- Why: the files say how many processes had some where a run was short of its `-pc`, and the runs of a tuning ask for as many as fit.
+- Revisit when: 3.77.0.

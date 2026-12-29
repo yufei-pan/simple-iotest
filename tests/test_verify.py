@@ -39,6 +39,19 @@ def worker_files(work_dir):
     return [(work_dir / "0000" / name).read_bytes() for name in ("temp_1.bin", "temp_2.bin")]
 
 
+@pytest.fixture
+def run_short(run_main, iotest_mod, monkeypatch):
+    # a run that has room for no more than so many processes, whatever its -pc
+    def _run(room, modes, **options):
+        with monkeypatch.context() as patch:
+            patch.setattr(iotest_mod, "allow_open_files", lambda process_count: min(process_count, room))
+            result = run_main(modes, **options)
+        assert result["process_count"] == min(room, options["process_count"])
+        return result
+
+    return _run
+
+
 def test_verify_implies_unique_and_survives_replace(iotest_mod):
     options = iotest_mod.RunOptions(file_size=28, file_count=1, process_count=1, modes=["write"], verify=True)
     # tuning runs every attempt through replace(), which rebuilds the options from their attributes
@@ -98,9 +111,9 @@ def test_a_verified_read_reports_files_that_are_gone_or_cut_short(run_main, iote
 
 
 @pytest.mark.parametrize("short_of,last_there", [("memory", True), ("memory", False), ("open files", True)])
-def test_a_verified_read_reports_the_files_that_it_had_no_room_to_check(run_main, iotest_mod, work_dir, memory_left, monkeypatch, short_of,
-                                                                        last_there):
-    run_main(["write"], process_count=3, file_count=2, verify=True)
+def test_a_verified_read_reports_the_files_that_it_had_no_room_to_check(run_main, run_short, iotest_mod, work_dir, memory_left, monkeypatch,
+                                                                        rec_tl, short_of, last_there):
+    run_short(3, ["write"], process_count=5, file_count=2, verify=True)
     if not last_there:
         # the files of the others say that there were some
         shutil.rmtree(str(work_dir / "0002"))
@@ -109,8 +122,9 @@ def test_a_verified_read_reports_the_files_that_it_had_no_room_to_check(run_main
     else:
         monkeypatch.setattr(iotest_mod, "allow_open_files", lambda process_count: 1)
     # the fourth and the fifth have no files: the run that wrote them had no more than three either
-    result = run_main(["read"], process_count=5, file_count=2, verify=True)
+    result = run_main(["read"], process_count=5, file_count=2, verify=True, tl=rec_tl)
     assert result["process_count"] == 1 and len(result["outResults"]["read"]) == 2
+    assert "--verify looks for the files of 1 of 5 processes: there is no room for more." in rec_tl.printed
     assert result["failedOps"]["read"] == [
         f"not checked: no room for the process that reads the files of {name}" for name in ("0001", "0001", "0002", "0002")]
     # what this run wrote itself is what it checks, and a benchmark of reads checks nothing
@@ -120,15 +134,18 @@ def test_a_verified_read_reports_the_files_that_it_had_no_room_to_check(run_main
         assert iotest_mod.total_failed_ops(result) == 0
 
 
-@pytest.mark.parametrize("mode", ["write", "random"])
+@pytest.mark.patches_workers
+@pytest.mark.parametrize("mode", ["write", "a random pass that only reads", "a random pass that only writes"])
 @pytest.mark.parametrize("block_size", [None, 4096])
 def test_a_verified_read_has_as_many_processes_as_the_run_that_wrote_its_files(run_main, iotest_mod, monkeypatch, memory_left, bare_workers,
                                                                                mode, block_size):
     # under a limit that leaves fewer writers than readers it looked for files that no process had written, and exited 1
     monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
     memory_left(4.2 * 2**20, limited=True, kills_writers=True)
+    # (the files that it only reads are its layout pass's)
+    monkeypatch.setattr(iotest_mod.random, "getrandbits", lambda n: 0 if mode.endswith("reads") else 2**n - 1)
     options = dict(process_count=8, file_size=2**20, block_size=block_size, verify=True)
-    wrote = run_main([mode], **options)["process_count"]
+    wrote = run_main(["write" if mode == "write" else "random"], **options)["process_count"]
     result = run_main(["read"], **options)
     assert wrote < result["process_count"] and result["mode_process_counts"] == {"read": wrote}
     assert iotest_mod.total_failed_ops(result) == 0
@@ -137,12 +154,12 @@ def test_a_verified_read_has_as_many_processes_as_the_run_that_wrote_its_files(r
 @pytest.mark.parametrize("process_count", [3, 8])
 @pytest.mark.parametrize("left", ["an empty file", "its folder", "nothing"])
 @pytest.mark.parametrize("by_this_version", [True, False])
-def test_a_verified_read_misses_the_files_of_the_last_process(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers, rec_tl,
-                                                              by_this_version, left, process_count):
+def test_a_verified_read_misses_the_files_of_the_last_process(run_main, run_short, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers,
+                                                              rec_tl, by_this_version, left, process_count):
     # a run with more memory had three processes. Here three readers fit and two writers, which is how many still have files. What a
     # run takes once would leave room for two readers, one fewer than in 3.75.0
     if by_this_version:
-        run_main(["write"], process_count=3, file_size=2**20, verify=True)
+        run_short(3, ["write"], process_count=process_count, file_size=2**20, verify=True)
     else:
         # as 3.75.0 wrote them: they do not say how many
         iotest_mod.run_layout(1, 2**20, [str(work_dir)], None, range(3), True, True, rec_tl, True, None, True)
@@ -158,27 +175,74 @@ def test_a_verified_read_misses_the_files_of_the_last_process(run_main, iotest_m
     assert result["failedOps"]["read"] == [f"{path} is missing or not 1048576 bytes"] and len(result["outResults"]["read"]) == 2
 
 
-def test_a_verified_read_says_that_fewer_processes_wrote(run_main, iotest_mod, rec_tl):
-    # as a tuning leaves the files: its first run had the most processes. The other passes have as many as asked for
+def test_a_verified_read_says_that_fewer_processes_wrote(run_main, run_short, iotest_mod, rec_tl):
+    # the other passes have as many as asked for
     said = "--verify looks for the files of 4 of 8 processes: the run that wrote them had 4."
-    for process_count in (4, 2):
-        run_main(["write"], process_count=process_count, file_count=2, verify=True)
+    run_short(4, ["write"], process_count=8, file_count=2, verify=True)
     result = run_main(["read", "index"], process_count=8, file_count=2, verify=True, tl=rec_tl)
     assert result["mode_process_counts"] == {"read": 4, "index": 8} and iotest_mod.total_failed_ops(result) == 0
     assert said in rec_tl.printed
     del rec_tl.printed[:]
     # files that were not written with --verify say nothing, whatever is in them
-    run_main(["read"], process_count=5, file_count=2, zeros=False)
+    run_main(["write"], process_count=5, file_count=2, zeros=False)
     result = run_main(["read"], process_count=6, file_count=2, verify=True, tl=rec_tl)
-    assert len(result["failedOps"]["read"]) == 4 and not any(m.startswith("--verify looks") for m in rec_tl.printed)
+    assert len(result["failedOps"]["read"]) == 12 and not any(m.startswith("--verify looks") for m in rec_tl.printed)
 
 
-@pytest.mark.parametrize("count", [0, 1, 255])
+def test_a_verified_read_misses_a_lost_directory_of_four(run_main, run_short, tmp_path):
+    # each process has its files in the next directory: the last one's were all that said how many there are
+    options = dict(process_count=8, directory=[str(tmp_path / name) for name in "abcd"], verify=True)
+    run_short(4, ["write"], **options)
+    path = tmp_path / "d" / "0003" / "temp_1.bin"
+    path.unlink()
+    result = run_main(["read"], **options)
+    assert result["mode_process_counts"] == {"read": 4}
+    assert result["failedOps"]["read"] == [f"{path} is missing or not 1024 bytes"]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads every file")
+def test_a_verified_read_goes_on_where_the_file_that_says_the_count_cannot_be_read(run_main, run_short, iotest_mod, work_dir):
+    run_short(2, ["write"], process_count=4, verify=True)
+    path = work_dir / "0001" / "temp_1.bin"
+    path.chmod(0)
+    result = run_main(["read"], process_count=4, verify=True)
+    path.chmod(0o644)
+    # that one, and those of the two that had no process
+    assert iotest_mod.total_failed_ops(result) == 3
+
+
+@pytest.mark.parametrize("process_count,then", [(8, 8), (3, 3), (3, 2)])
+def test_a_verified_read_misses_a_lost_file_that_a_smaller_run_had_left(run_main, run_short, work_dir, process_count, then):
+    # three processes wrote, then two, as there was room for no more or none asked for: the files of those two are there
+    run_short(3, ["write"], process_count=process_count, verify=True)
+    run_short(2, ["write"], process_count=then, verify=True)
+    path = work_dir / "0002" / "temp_1.bin"
+    path.unlink()
+    result = run_main(["read"], process_count=process_count, verify=True)
+    assert result["failedOps"]["read"] == [f"{path} is missing or not 1024 bytes"] and len(result["outResults"]["read"]) == 2
+
+
+@pytest.mark.parametrize("block_size", [None, 300])
+def test_a_plain_read_beside_verified_files_writes_what_a_verified_one_can_check(run_main, run_short, iotest_mod, work_dir, block_size):
+    # it can have room for more processes than the run that wrote, and writes the files of the others: they were called damaged
+    options = dict(process_count=6, file_count=2, block_size=block_size)
+    run_short(2, ["write"], verify=True, **options)
+    assert iotest_mod.total_failed_ops(run_short(4, ["read"], **options)) == 0
+    result = run_main(["read"], verify=True, **options)
+    assert result["mode_process_counts"] == {"read": 4} and iotest_mod.total_failed_ops(result) == 0
+    path = work_dir / "0003" / "temp_2.bin"
+    path.unlink()
+    result = run_main(["read"], verify=True, **options)
+    assert result["failedOps"]["read"] == [f"{path} is missing or not 1024 bytes"]
+
+
+@pytest.mark.parametrize("count", [1, 2, 255])
 def test_a_damaged_count_takes_no_file_out_of_the_check(run_main, work_dir, count):
     run_main(["write"], process_count=3, verify=True)
     path = work_dir / "0002" / "temp_1.bin"
     data = bytearray(path.read_bytes())
-    assert data[:16] == struct.pack("<IIQ", 0, 3, 0)
+    # all of -pc wrote: the files are those of 3.75.0
+    assert data[:16] == bytes(16)
     data[4] = count
     path.write_bytes(bytes(data))
     result = run_main(["read"], process_count=3, verify=True)
@@ -187,14 +251,14 @@ def test_a_damaged_count_takes_no_file_out_of_the_check(run_main, work_dir, coun
 
 @pytest.mark.parametrize("process_count", [8, 12])
 @pytest.mark.parametrize("block_size,kills_writers", [(None, True), (4096, True), (4096, False)])
-def test_a_verified_read_checks_what_a_run_with_more_memory_wrote(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, block_size,
-                                                                  kills_writers, process_count):
+def test_a_verified_read_checks_what_a_run_with_more_memory_wrote(run_main, run_short, iotest_mod, monkeypatch, memory_left, bare_workers,
+                                                                  block_size, kills_writers, process_count):
     # another host, or 3.75.0, had room for 8 writers. A reader takes less than a writer: it needs none of the room of the files
     # that wait for the disk, nor with -bs a pool of test data
     monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
     size = 2**20 if kills_writers else 2**17
     options = dict(file_count=1, file_size=size, block_size=block_size, verify=True)
-    run_main(["write"], process_count=8, **options)
+    run_short(8, ["write"], process_count=process_count, **options)
     memory_left(9.7 * (size if block_size is None else 8192), limited=True, kills_writers=kills_writers)
     result = run_main(["read"], process_count=process_count, **options)
     assert result["mode_process_counts"] == {"read": 8} and iotest_mod.total_failed_ops(result) == 0

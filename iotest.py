@@ -432,7 +432,7 @@ class FileContent:
 		self.prepare()
 		stamp = None
 		seal = None
-		# the upper half of the tags' file number, 0 until 3.75.0, says how many processes the run has (written_by())
+		# the upper half of the tags' file number says how many processes have files where not all of -pc do (written_by())
 		file_index = index + (self.process_count << 32)
 		if self.unique and self.block_size:
 			# the pool is reused for every chunk, so each one is stamped as it goes out, inside the timed write
@@ -1091,9 +1091,9 @@ def scan_worker_files(directories, process_count, file_count, file_size):
 	return scan
 
 def written_by(directories, file_count, scan):
-	# how many workers were given files: as many as the run had that wrote those of the last worker that has any, which their
-	# first tag says (FileContent.write()); a later write of more would have written them too. 0 where it does not: files of
-	# 3.75.0 and older, or without the tags of -u, or none
+	# how many workers were given files where a run was short of its -pc: what the first tag of the last worker that has any says
+	# (FileContent.write()); a later write of more would have written them too. 0 where it does not: as many as -pc asked for, files
+	# of 3.75.0 and older, or without the tags of -u, or none
 	last, path = 0, ''
 	for number, ((directory, counter_name), (existing, _, _)) in enumerate(zip(worker_dirs(directories, len(scan)), scan), 1):
 		if existing:
@@ -2302,6 +2302,10 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 	# the workers whose files a pass that reads would not find, kept up as the passes write and delete them
 	missing = [counter for counter, (_, wrong, _) in enumerate(scan[:process_count]) if wrong]
 	checking = verifies_first(options)
+	# what the tags of the files written now say: how many workers have files then, or 0, as until 3.75.0, where that is all of -pc.
+	# An earlier run's beyond this one's stay, and a later --verify is to miss them if they are lost
+	with_files = max([process_count] + [number for number, (existing, _, _) in enumerate(scan, 1) if existing])
+	with_files = with_files if with_files < options.process_count else 0
 	# a --verify looks for no files that the run which wrote had no process for
 	written = written_by(directories, file_count, scan) if checking else 0
 	checked = min(process_count, written or process_count)
@@ -2365,8 +2369,10 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 		# before a pass that reads: False, with the failures under a key of their own (layout_1, layout_2, ... when
 		# several fail), when a file it reads could not be written. The report, the JSON and the report files show
 		# them, the run exits 1, and the pass is skipped. The layout's writes are not timed: it has no times
-		failures = run_layout(file_count, file_size, directories, run_id, workers, quiet, zeros, tl, unique,
-			block_size, verify, process_count)
+		# Beside files with such tags these get them and a checksum too, or a later --verify calls them damaged
+		tagged = run_id is None and written_by(directories, file_count, scan) > 0
+		failures = run_layout(file_count, file_size, directories, run_id, workers, quiet, zeros, tl, unique or tagged,
+			block_size, verify or tagged, with_files)
 		if failures:
 			add_key(keys, 'layout', failures, len(workers), planned_ops=file_count * len(workers))
 		return not failures
@@ -2383,7 +2389,7 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 			thread_start_time = shared_clock() + processStartDelay
 		processes = {role: [Process(target=worker, args=(file_count, file_size, directories[counter % len(directories)], role,
 			worker_counter_name(counter), quiet, zeros, thread_start_time, unique, json_to_stdout, options.timeline, block_size,
-			verify, run_id, process_count)) for counter in range(count)] for role, count in roles.items()}
+			verify, run_id, with_files)) for counter in range(count)] for role, count in roles.items()}
 		run_processes(list(itertools.chain(*processes.values())))
 		came_back = {}
 		all_late, timelines = [], []
