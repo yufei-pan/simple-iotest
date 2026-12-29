@@ -494,6 +494,15 @@ def test_a_file_that_does_not_fit_into_the_limit_is_said_and_lowers_nothing(run_
     assert any(m.startswith("The files to write do not fit into the memory limit") for m in rec_tl.printed)
 
 
+def test_a_run_that_does_not_fit_without_its_files_says_nothing_about_them(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl):
+    # a file of 1 MiB under a limit of 64 MB on Python 3.14: what a run takes once is more than it leaves, not the file
+    memory_left(30 * MiB, limited=True, kills_writers=True)
+    monkeypatch.setattr(iotest_mod, "shared_memory", lambda: 40 * MiB, raising=False)
+    assert run_main(["write"], file_size=MiB, tl=rec_tl)["process_count"] == 1
+    assert any(m.startswith("Estimated total memory usage is more than") for m in rec_tl.printed)
+    assert not any("files to write" in m for m in rec_tl.printed)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="parses Linux /proc/self/mountinfo with POSIX paths")
 @pytest.mark.parametrize("fstype,process_count", [("zfs", 8), ("tmpfs", 4), ("ext4", 5)])
 def test_only_files_in_the_page_cache_wait_there(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers, fstype, process_count):

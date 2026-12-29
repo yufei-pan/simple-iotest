@@ -2153,10 +2153,11 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	fewest = 2 if 'simultaneous' in modes else 1
 	# the files that wait for the disk count against a group's limit, but not those that never do, nor ZFS's
 	waits_in_group = limited and limit_kills_writers() and not all(is_on(d, (*MEMORY_FILESYSTEMS, 'zfs'), mountinfo) for d in directories)
-	if waits_in_group and unwritten(fewest) and memory_needed(fewest) > memory + swap:
+	if waits_in_group and memory_needed(fewest) > memory + swap:
 		# fewer processes do not help then: a single writer was killed as often as three or four
 		waits_in_group = False
-		if not checks:
+		# said only where the files are what does not fit: without them the run does
+		if not checks and memory_needed(fewest) <= memory + swap:
 			tl.teeerror("The files to write do not fit into the memory limit of this container or batch job, and this Linux may kill a process "
 				"(exit code -9) sooner than it waits for the disk. Give a higher limit or a smaller -fs.")
 	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
