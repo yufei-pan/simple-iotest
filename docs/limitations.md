@@ -36,8 +36,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the read writes the files that are missing before it reads them, and those count against the limit while they wait for the disk, so each run finds more files there and has fewer to write.
 - Revisit when: 3.77.0: lay the files out in turns of as many as fit.
 
-### After a tuned write that memory held back, `--verify read` can count files that were never written
+### With `--verify`, a run that just fits a memory limit can still lose a process
 - Kind: deferred
-- What the operator sees: under a memory limit that has not room for all of `-pc`, a `write` with `--verify` and `-wtpt` and then `--verify read` with the same options ends with files `missing` and exit 1 (4 in a container of 400 MB; 3.75.0: 1). Nothing is lost. Way out: give the read a `-pc` of the most processes that the tuning ran.
-- Why: the files say how many processes had some where a run was short of its `-pc`, and the runs of a tuning ask for as many as fit.
+- What the operator sees: under the memory limit of a container or a batch job, on a Linux with the multi-generational LRU on, a run that writes with `--verify` can lose a process (exit code -9, exit 1), as every run that writes can in 3.75.0: in a container of 400 MB 6 of 20 runs with files of 20 MiB and 12 processes, and half of those with `-fs 100m -bs 1m -pc 8` (3.75.0: 5 of 20, and half). From 3.76.0 iotest says before it writes that this can happen, and which `-pc` avoids it. Way out: that `-pc`, for this run and for each read of its files.
+- Why: a `--verify` that only reads looks for the files of as many processes as it has room for, and nothing on the disk says how many wrote. With fewer writers it called files missing that were never written; inferring their number, and recording it in the files, each passed over lost files somewhere (exit 0).
+- Revisit when: 3.77.0, with the entry below.
+
+### Where memory has no room for all of `-pc`, `--verify read` can call files missing that were never written, and pass over lost ones
+- Kind: deferred
+- What the operator sees: after a `write` with `-bs`, or a `random`, with `--verify`, a `--verify read` with the same options ends with files `missing`, exit 1 (in a container of 400 MB with `-fs 20m -pc 30`: 17 of 30 after `-bs 1m`, 5 of 11 after `random`). Now and then also after any other run, where a little more memory is free for the read than there was for the write (12 processes and 11). Nothing is lost then. The other way round, where the run that wrote had more memory and all files beyond those that the read has room for are gone, it exits 0, with the line `Reducing the number of processes to N`. 3.75.0 does the same in all of them. Way out: a `-pc` that fits, for the run that writes and for each read; `process_count` in the JSON says how many ran.
+- Why: such a run takes more memory for each process than one that reads, or finds more or less of it, and nothing on the disk says how many processes it had.
 - Revisit when: 3.77.0.

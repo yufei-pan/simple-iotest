@@ -489,12 +489,14 @@ def test_no_more_than_a_gigabyte_and_a_half_of_the_files_counts(iotest_mod, work
     assert iotest_mod.check_run(options, rec_tl, iotest_mod.scan_run_files(options))[0] == 8
 
 
-def test_a_file_that_does_not_fit_into_the_limit_is_said_and_lowers_nothing(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl):
+@pytest.mark.parametrize("verify", [False, True])
+def test_a_file_that_does_not_fit_into_the_limit_is_said_and_lowers_nothing(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl,
+                                                                            verify):
     # a container of 200 MB lost its only writer of a file of 300 MB in 9 of 10 runs, and one of four in 6 of 10
     monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
     memory_left(0.9 * MiB, limited=True, kills_writers=True)
-    assert run_main(["write"], process_count=8, file_size=MiB, block_size=4096, tl=rec_tl)["process_count"] == 8
-    assert any(m.startswith("The files to write do not fit into the memory limit") for m in rec_tl.printed)
+    assert run_main(["write"], process_count=8, file_size=MiB, block_size=4096, verify=verify, tl=rec_tl)["process_count"] == 8
+    assert [m[:22] for m in rec_tl.printed if "this Linux may kill" in m] == ["The files to write do "]
 
 
 @pytest.mark.parametrize("kills_writers", [True, False])
