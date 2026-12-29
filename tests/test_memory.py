@@ -243,18 +243,21 @@ size                            4    {size}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="opens a file in the place of Linux's")
-@pytest.mark.parametrize("arcstats,zfs,lxc", [
-    (None, 0, False), (ARCSTATS.format(size=800000, smallest=300000), 500000, False), (ARCSTATS.format(size=7680, smallest=300000), 0, False),
-    ("something else\n", 0, False), (ARCSTATS.format(size=800000, smallest=300000), 0, True)],
-    ids=["no ZFS", "a full cache", "an empty one", "not what it knows", "an LXC container, which sees the cache of the whole host"])
-def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path, arcstats, zfs, lxc):
+@pytest.mark.parametrize("arcstats,zfs,lxc,first_user", [
+    (None, 0, False, 0), (ARCSTATS.format(size=800000, smallest=300000), 500000, False, 0),
+    (ARCSTATS.format(size=7680, smallest=300000), 0, False, 0), ("something else\n", 0, False, 0),
+    (ARCSTATS.format(size=800000, smallest=300000), 0, True, 0), (ARCSTATS.format(size=800000, smallest=300000), 0, False, 100000)],
+    ids=["no ZFS", "a full cache", "an empty one", "not what it knows", "an LXC container, which sees the cache of the whole host",
+         "Docker inside an LXC container, whose limit nothing shows"])
+def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path, arcstats, zfs, lxc, first_user):
     # neither what is free without the caches, nor the swap that is there in all; and what ZFS can give back of its cache, which
     # Linux counts as used
-    meminfo, arc = tmp_path / "meminfo", tmp_path / "arcstats"
+    meminfo, arc, users = tmp_path / "meminfo", tmp_path / "arcstats", tmp_path / "uid_map"
+    users.write_text("%10d %10d %10d\n" % (0, first_user, 65536 if first_user else 4294967295))
     meminfo.write_text("MemTotal: 900 kB\nMemFree: 100 kB\nMemAvailable: 500 kB\nSwapTotal: 800 kB\nSwapFree: 700 kB\nHugePages_Total: 0\n")
     if arcstats is not None:
         arc.write_text(arcstats)
-    fakes = {"/proc/meminfo": str(meminfo), "/proc/spl/kstat/zfs/arcstats": str(arc)}
+    fakes = {"/proc/meminfo": str(meminfo), "/proc/spl/kstat/zfs/arcstats": str(arc), "/proc/self/uid_map": str(users)}
     # lxcfs is mounted on it there
     monkeypatch.setattr(iotest_mod.os.path, "ismount", lambda path: lxc and path == "/proc/meminfo")
     monkeypatch.setattr(iotest_mod.sys, "platform", "linux")

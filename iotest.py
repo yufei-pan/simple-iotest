@@ -1665,6 +1665,15 @@ def in_lxc():
 	# not show (Proxmox sets it one above them). ZFS's figures are the whole host's there
 	return os.path.ismount('/proc/meminfo')
 
+def in_user_namespace():
+	# as in an unprivileged LXC container, and in Docker inside one: there /proc/meminfo is the whole host's, and nothing shows the limit
+	# around it
+	try:
+		with open('/proc/self/uid_map') as f:
+			return f.read().split() != ['0', '0', str(2**32 - 1)]
+	except OSError:
+		return False
+
 def zfs_cache():
 	# what ZFS gives back of its own cache (the ARC) when others need memory: all but its smallest size. Linux counts it as used.
 	# With 3.1 GiB of 3.8 in it, 55 runs that took nearly all of that lost no process (ZFS 2.1, Linux 6.1, 2026-12-28)
@@ -1684,7 +1693,7 @@ def read_meminfo():
 			return mac_free_memory(vm_stat.stdout), 0
 		with open('/proc/meminfo') as f:
 			sizes = {name: int(size.split()[0]) * 1024 for name, _, size in (line.partition(':') for line in f)}
-		return sizes['MemAvailable'] + (0 if in_lxc() else zfs_cache()), sizes['SwapFree']
+		return sizes['MemAvailable'] + (0 if in_lxc() or in_user_namespace() else zfs_cache()), sizes['SwapFree']
 	except (OSError, subprocess.SubprocessError, AttributeError, KeyError):
 		return math.inf, 0
 
@@ -2110,6 +2119,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	checks = verifies_first(options)
 	if checks:
 		scan = [(existing, 0, 0) for existing, _, _ in scan]
+	# the workers up to the last one that has files
+	written = max((count for count, (existing, _, _) in enumerate(scan, 1) if existing), default=0)
 	block_size = effective_block_size(options.block_size, file_size)
 	worker_needs = functools.partial(memory_per_process, buffer_size=content_size(file_size, block_size), file_count=file_count,
 		timeline=options.timeline, read_size=block_size or file_size)
@@ -2123,9 +2134,11 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		return space_needed(modes, file_size, file_count, count, directories, *split(count), mountinfo, scan)
 
 	def laying_out(count):
-		# a layout pass has only the workers whose files are not there. A --verify that only reads writes nothing, but counts as
-		# the run that wrote its files: with fewer processes than that one it leaves some unchecked, with more it finds none for them
-		return count if checks else sum(1 for _, wrong, _ in scan[:count] if wrong)
+		# a layout pass has only the workers whose files are not there. A --verify that only reads writes nothing; more processes than
+		# have files count as the run that wrote them, which had room for no more: they would find none
+		if checks:
+			return count if count > written else 0
+		return sum(1 for _, wrong, _ in scan[:count] if wrong)
 
 	def workers_need(count, margin=MEMORY_MARGIN):
 		# by the pass that takes the most
@@ -2165,7 +2178,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
 		tl.teeerror(f"Physical available memory: {format_bytes(memory)}B{of_what}")
 		tl.teeerror(f"Swap available memory: {format_bytes(swap)}B")
-		with_files = ' (the files being written count under this limit)' if waits_in_group and unwritten(process_count) else ''
+		with_files = '' if not (waits_in_group and unwritten(process_count)) else (
+			' (counted as the run that wrote the files)' if checks else ' (the files being written count under this limit)')
 		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B{with_files}")
 		# refused is only what cannot go well: what is in use now may make room (macOS swaps), but not beyond the whole machine, or
 		# a limit. Nor for test files that stay in memory: they are no process's, so the OOM killer would end others for them

@@ -126,6 +126,21 @@ def test_a_verified_read_has_as_many_processes_as_the_run_that_wrote_its_files(r
         assert result["process_count"] == (2 if block_size is None else 3) and iotest_mod.total_failed_ops(result) == 0
 
 
+@pytest.mark.parametrize("process_count", [8, 12])
+@pytest.mark.parametrize("block_size,kills_writers", [(None, True), (4096, True), (4096, False)])
+def test_a_verified_read_checks_what_a_run_with_more_memory_wrote(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, block_size,
+                                                                  kills_writers, process_count):
+    # another host, or 3.75.0, had room for 8 writers. A reader takes less than a writer: it needs none of the room of the files
+    # that wait for the disk, nor with -bs a pool of test data
+    monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
+    size = 2**20 if kills_writers else 2**17
+    options = dict(file_count=1, file_size=size, block_size=block_size, verify=True)
+    run_main(["write"], process_count=8, **options)
+    memory_left(9.7 * (size if block_size is None else 8192), limited=True, kills_writers=kills_writers)
+    result = run_main(["read"], process_count=process_count, **options)
+    assert result["process_count"] == 8 and iotest_mod.total_failed_ops(result) == 0
+
+
 def test_a_verified_read_of_a_damaged_file_needs_no_free_space(run_main, iotest_mod, work_dir, monkeypatch):
     run_main(["write"], verify=True)
     (work_dir / "0000" / "temp_1.bin").unlink()
