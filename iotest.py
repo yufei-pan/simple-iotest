@@ -2179,8 +2179,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		taken_once, waits_in_group = 0, False
 		if safe < fitting():
 			tl.teeerror("Under the memory limit of this container or batch job, this Linux may kill a process (exit code -9) sooner than it waits "
-				"for the disk. With --verify the number of processes is not lowered for that, as a later read goes by it. "
-				f"To avoid it, give -pc {safe}, here and to each read of these files.")
+				"for the disk. With --verify the number of processes is not lowered for that, as a later read of the files goes by it. "
+				f"To avoid it, give -pc {safe}, and the same to any later read of files that it leaves.")
 	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
 	if memory_needed(process_count) > memory + swap:
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")

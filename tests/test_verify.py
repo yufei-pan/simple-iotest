@@ -145,7 +145,7 @@ def test_a_verified_write_says_with_how_many_processes_none_is_killed(run_main, 
     result = run_main(modes, process_count=process_count, file_size=2**20, verify=True, tl=rec_tl)
     assert result["process_count"] == min(process_count, 4)
     said = [m for m in rec_tl.printed if "this Linux may kill a process" in m]
-    assert len(said) == (safe is not None) and all(f"give -pc {safe}, here and to each read" in m for m in said)
+    assert len(said) == (safe is not None) and all(f"give -pc {safe}, and the same to any later read of files that it leaves" in m for m in said)
 
 
 def test_a_verified_read_of_a_damaged_file_needs_no_free_space(run_main, iotest_mod, work_dir, monkeypatch):
