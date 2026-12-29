@@ -126,13 +126,13 @@ def test_buffer_memory_per_mode(iotest_mod, modes, contents, reads):
 
 
 @pytest.mark.parametrize("missing,block_size,expected_pc", [
-    (0, None, 4), (4, None, 4), (0, 512, 4), (4, 512, 2),
-    # the layout pass has one worker, which holds no more than the readers after it: 3.73.0 counted a file for all 4
+    (0, None, 4), (4, None, 4), (0, 512, 4), (4, 512, 4),
+    # the layout pass has one worker, which holds no more than the readers after it
     (1, 512, 4)])
 def test_memory_guard_counts_read_buffers_and_the_layout_before_them(run_main, iotest_mod, work_dir, memory_left, bare_workers, missing,
                                                                      block_size, expected_pc):
     # just enough for 4 read workers, which hold only a read buffer. A layout pass runs before them, not in them: its
-    # workers hold a file each, no more than the readers do, unless the readers go block by block
+    # workers hold a file each, more than the readers do when those go block by block: then they start in turns
     available = int(4 * iotest_mod.memory_per_process(["read"], 1024, 1, read_size=block_size)) + 1
     run_main(["write"], process_count=4)
     for counter in range(missing):
@@ -863,8 +863,8 @@ def test_index_only_run_is_not_cut_for_buffers_it_never_holds(run_main, iotest_m
 
 
 @pytest.mark.parametrize("modes,files_there,memory,process_count", [
-    # the layout pass writes every file, and they wait as any other write does
-    (["read"], 0, 10.1, 5),
+    # the layout pass writes every file, in turns of 5, and lowers no count: 8 read
+    (["read"], 0, 10.1, 8),
     # comprehensive writes too, and its files are not laid out before
     (["comprehensive"], 0, 10.1, 3),
     # nothing is written: the margin of a fifth stays
@@ -887,3 +887,75 @@ def test_one_directory_in_the_page_cache_is_enough(run_main, iotest_mod, work_di
     memory_left(10.1 * MiB, limited=True, kills_writers=True)
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
     assert run_main(["write"], process_count=8, file_size=MiB, directory=[str(work_dir), str(second)])["process_count"] == 5
+
+
+@pytest.fixture
+def layout_turns(iotest_mod, monkeypatch):
+    # the workers of each turn of the layout passes, all of which are done before the next turn starts
+    turns = []
+    real = iotest_mod.run_processes
+
+    def spy(processes):
+        names = [p._args[4] for p in processes if p._target is iotest_mod.layout_worker]
+        real(processes)
+        if names:
+            assert not any(p.is_alive() for p in processes)
+            turns.append(names)
+
+    monkeypatch.setattr(iotest_mod, "run_processes", spy)
+    return turns
+
+
+def names(*counters):
+    return [f"{counter:04d}" for counter in counters]
+
+
+@pytest.mark.parametrize("memory,limited,block_size,turns", [
+    # a turn's workers hold a file each, and as much of it waits for the disk
+    (10.1, True, None, [names(0, 1, 2, 3, 4), names(5, 6, 7)]),
+    (16.1, True, None, [names(*range(8))]),
+    # no limit but the machine's
+    (10.1, False, None, [names(*range(8))]),
+    # the readers hold a block, the layout's workers a file (with -bs up to 16 MiB of it)
+    (5, False, 4096, [names(0, 1, 2, 3), names(4, 5, 6, 7)]),
+])
+def test_a_layout_pass_writes_in_turns_of_as_many_as_fit(run_main, work_dir, memory_left, bare_workers, layout_turns, rec_tl, memory, limited,
+                                                          block_size, turns):
+    # 3.76.0 ran the whole read with as many processes as could write at a time
+    memory_left(memory * MiB, limited=limited, kills_writers=True)
+    result = run_main(["read"], process_count=8, file_size=MiB, block_size=block_size, tl=rec_tl)
+    assert result["process_count"] == 8 and len(result["outResults"]["read"]) == 8
+    assert layout_turns == turns
+    line = next(m for m in rec_tl.printed if m.startswith("Layout pass, not timed: "))
+    assert line.endswith("(8 workers)..." if len(turns) == 1 else f"(8 workers, {len(turns[0])} at a time)...")
+
+
+def test_a_layout_in_turns_counts_the_failures_of_each(run_main, work_dir, memory_left, bare_workers, layout_turns, rec_tl):
+    # a folder where a file belongs, in the first turn and in the second
+    for name in names(1, 6):
+        (work_dir / name / "temp_1.bin").mkdir(parents=True)
+    memory_left(10.1 * MiB, limited=True, kills_writers=True)
+    result = run_main(["read"], process_count=8, file_size=MiB, tl=rec_tl)
+    assert len(layout_turns) == 2
+    assert len(result["failedOps"]["layout"]) == 2 and result["mode_process_counts"] == {"layout": 8}
+
+
+def test_a_tuning_lays_out_in_turns(iotest_mod, work_dir, memory_left, bare_workers, layout_turns, rec_tl):
+    # every run of a tuning goes by what was found before the first
+    memory_left(10.1 * MiB, limited=True, kills_writers=True)
+    options = iotest_mod.RunOptions(file_size=MiB, file_count=1, process_count=8, directories=str(work_dir), modes=["read"], zeros=True,
+        no_report=True, benchmark_time=1)
+    iotest_mod.tune_for_targets(options, rec_tl, None, 1)
+    assert layout_turns == [names(0, 1, 2, 3, 4), names(5, 6, 7)]
+
+
+def test_a_file_that_does_not_fit_keeps_the_processes_whose_files_are_there(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers,
+                                                                           layout_turns, rec_tl):
+    # no turn is small enough: under a limit of 200 MB two of four writers of 300 MiB were lost, and one process with its file read it well
+    monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
+    run_main(["write"], process_count=2, file_size=MiB)
+    memory_left(0.9 * MiB, limited=True, kills_writers=True)
+    assert run_main(["read"], process_count=8, file_size=MiB, block_size=4096, tl=rec_tl)["process_count"] == 2
+    assert layout_turns == []
+    total = next(m for m in rec_tl.printed if m.startswith("Estimated total memory usage: "))
+    assert total.endswith(" (the files being written count under this limit)")

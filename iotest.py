@@ -1314,15 +1314,18 @@ def cleanup_simultaneous_tree(directories, run_id):
 		shutil.rmtree(simultaneous_tree(base, run_id), ignore_errors=True)
 
 def run_layout(file_count, file_size, directories, run_id, workers,
-		quiet, zeros, tl, unique=False, block_size=None, verify=False):
+		quiet, zeros, tl, unique=False, block_size=None, verify=False, at_a_time=None):
 	# writes what the next pass reads and does not find, untimed (layout_worker()), for these workers (their
-	# numbers): the plain workers' files, or a simultaneous run's with its run_id. Returns an error text per file
-	# that could not be written
-	tl.teeprint(f"Layout pass, not timed: writing the files to read that are missing or of another size ({len(workers)} workers)...")
+	# numbers), at_a_time of them in each turn (None: all): the plain workers' files, or a simultaneous run's with its run_id.
+	# Returns an error text per file that could not be written
+	at_a_time = min(at_a_time or len(workers), len(workers))
+	in_turns = f", {at_a_time} at a time" if at_a_time < len(workers) else ""
+	tl.teeprint(f"Layout pass, not timed: writing the files to read that are missing or of another size ({len(workers)} workers{in_turns})...")
 	layout_start = time.perf_counter()
 	processes = [Process(target=layout_worker, args=(file_count, file_size, directories[counter % len(directories)], run_id,
 		worker_counter_name(counter), quiet, zeros, unique, block_size, verify)) for counter in workers]
-	run_processes(processes)
+	for first in range(0, len(processes), at_a_time):
+		run_processes(processes[first:first + at_a_time])
 	# a worker that died (a MemoryError making its content, a directory it cannot create, ...) reported nothing, so all
 	# its files count as failed
 	failures = [error for p in processes for error in p.result or ()] + dead_worker_errors(processes, file_count)
@@ -2086,8 +2089,8 @@ def verifies_first(options):
 def check_run(options, tl, scan, write_count=None, tuning=False):
 	# everything that is looked at before anything is written, once for a run or for a tuning with all its runs, whose
 	# process counts only go down from here: what can make the figures too good, and whether the memory and the disks have
-	# what it takes. Returns the process count that there is memory for, and what to say in the reports: (in each, in those
-	# of reads). Exits when the run cannot fit. scan: scan_run_files(options)
+	# what it takes. Returns the process count that there is memory for, what to say in the reports: (in each, in those
+	# of reads), and how many workers of a layout pass fit at a time. Exits when the run cannot fit. scan: scan_run_files(options)
 	global largest_worker_run
 	modes, directories, process_count = options.modes, options.directories, options.process_count
 	file_size, file_count = int(options.file_size), options.file_count
@@ -2134,26 +2137,25 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		# a layout pass has only the workers whose files are not there
 		return sum(1 for _, wrong, _ in scan[:count] if wrong)
 
-	def workers_need(count, margin=MEMORY_MARGIN):
-		# by the pass that takes the most
-		return max(count * worker_needs(modes, margin=margin), laying_out(count) * worker_needs([*modes, 'layout'], margin=margin))
-
 	def files_in_memory(count):
 		needed = space(count)[0] if in_memory else {}
 		return sum(needed[d] for d in in_memory)
 
-	def unwritten(count):
-		# what waits for the disk when all that write at a time do (each syncs a file before its next one)
-		writers = count if any(mode in ('write', 'random', 'comprehensive') for mode in modes) else max(laying_out(count),
-			*(split(count) if 'simultaneous' in modes else (0,)))
-		return min(writers * file_size, MOST_UNWRITTEN)
+	def writing(count):
+		# how many write at a time in the timed passes, and in the layout of a simultaneous one
+		if any(mode in ('write', 'random', 'comprehensive') for mode in modes):
+			return count
+		return max(split(count)) if 'simultaneous' in modes else 0
 
-	def memory_needed(count):
-		needed = workers_need(count)
-		if waits_in_group:
-			# in the place of the margin
-			needed = max(needed, workers_need(count, margin=1) + unwritten(count))
-		return taken_once + needed + files_in_memory(count)
+	def pass_needs(count, pass_modes, writers):
+		# what waits for the disk (each writer syncs a file before its next one) counts in the place of the margin
+		unwritten = min(writers * file_size, MOST_UNWRITTEN) if waits_in_group else 0
+		return max(count * worker_needs(pass_modes), count * worker_needs(pass_modes, margin=1) + unwritten)
+
+	def memory_needed(count, at_a_time=1):
+		# by the pass that takes the most. Of a layout pass, which can start its workers in turns, one has to fit
+		turn = min(laying_out(count), at_a_time)
+		return taken_once + max(pass_needs(count, modes, writing(count)), pass_needs(turn, [*modes, 'layout'], turn)) + files_in_memory(count)
 
 	def fitting():
 		# as many as fit: a smaller count runs the same first workers, on the same files
@@ -2175,7 +2177,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	if options.verify:
 		# a --verify that only reads looks for the files of as many processes as it has room for, and nothing on the disk says how many
 		# those that wrote had: neither may have fewer for what the other does not count, nor fewer than until 3.75.0
-		safe = fitting() if waits_in_group and unwritten(process_count) else process_count
+		safe = fitting() if waits_in_group and writing(process_count) else process_count
 		taken_once, waits_in_group = 0, False
 		if safe < fitting():
 			tl.teeerror("Under the memory limit of this container or batch job, this Linux may kill a process (exit code -9) sooner than it waits "
@@ -2186,12 +2188,13 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
 		tl.teeerror(f"Physical available memory: {format_bytes(memory)}B{of_what}")
 		tl.teeerror(f"Swap available memory: {format_bytes(swap)}B")
-		with_files = ' (the files being written count under this limit)' if waits_in_group and unwritten(process_count) else ''
+		counted = writing(process_count) or memory_needed(process_count) > memory_needed(process_count, at_a_time=0)
+		with_files = ' (the files being written count under this limit)' if waits_in_group and counted else ''
 		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B{with_files}")
 		# refused is only what cannot go well: what is in use now may make room (macOS swaps), but not beyond the whole machine, or
 		# a limit. Nor for test files that stay in memory: they are no process's, so the OOM killer would end others for them
 		files = files_in_memory(fewest)
-		if workers_need(fewest, margin=1) + files > (memory if limited or files else whole_memory()) + swap:
+		if fewest * worker_needs([*modes, 'layout'] if laying_out(fewest) else modes, margin=1) + files > (memory if limited or files else whole_memory()) + swap:
 			room = 'what that limit leaves' if limited else 'the memory that is left' if files else 'all the memory of this machine'
 			tl.teeerror(f"Not even {fewest} process{'es' if fewest > 1 else ''}{', whose test files stay in memory,' if files else ''} "
 				f"would fit into {room}. Nothing was written. " + (
@@ -2219,18 +2222,20 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	warn_few_inodes(files, tl)
 	if not check_free_space(needed, tl, mountinfo, cow_extra):
 		sys.exit(1)
-	if memory_needed(process_count) > memory * 0.9:
+	# a layout pass that does not fit as a whole starts its workers in turns
+	at_a_time = next((count for count in range(process_count, 1, -1) if memory_needed(process_count, count) <= memory + swap), 1)
+	if memory_needed(process_count, at_a_time) > memory * 0.9:
 		tl.teeerror("Estimated total memory usage is more than 90% of the total non swap available memory.")
 		tl.teeerror("You may want to reduce the file size or the number of processes.")
 		tl.teeerror(f"Available memory: {format_bytes(memory)}B{of_what}")
-		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
+		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count, at_a_time))}B")
 		tl.teelog("If continuing, iotest will likely put very heavy pressure on swap memory and may lead to system crash.",level='critical')
 		tl.teelog(f"Exit now (press Ctrl+C) or iotest will continue anyway in {MEMORY_WARNING_PAUSE} seconds...",level='critical')
 		time.sleep(MEMORY_WARNING_PAUSE)
 		tl.teelog("Warning! Continuing anyway... ",level='warning')
 	# not before the pause: a run that is stopped there has written nothing, and the files are an earlier run's
 	largest_worker_run = process_count if any(mode in WORKER_FILE_MODES for mode in modes) else 0
-	return process_count, notes
+	return process_count, notes, at_a_time
 
 def run_iotest(options, tl=None, tuning_attempt=False, notes=None, simultaneous_write_count=None, simultaneous_layout_workers=None, **settings):
 	# one run (run_passes() names the settings). notes: check_run()'s, when a tuning has asked it for all its runs. With
@@ -2249,7 +2254,7 @@ def run_iotest(options, tl=None, tuning_attempt=False, notes=None, simultaneous_
 	scan = scan_run_files(options)
 	process_count = options.process_count
 	if notes is None:
-		process_count, notes = check_run(options, tl, scan, simultaneous_write_count)
+		process_count, notes, settings['layout_at_a_time'] = check_run(options, tl, scan, simultaneous_write_count)
 	try:
 		return run_passes(options, tl, process_count, notes, scan, tuning_attempt,
 			simultaneous_split(process_count, simultaneous_write_count), **settings)
@@ -2258,7 +2263,7 @@ def run_iotest(options, tl=None, tuning_attempt=False, notes=None, simultaneous_
 			to_the_end(cleanup_run, options, process_count)
 
 def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultaneous_roles, simultaneous_run_id=None,
-		simultaneous_skip_layout=False, simultaneous_skip_cleanup=False):
+		simultaneous_skip_layout=False, simultaneous_skip_cleanup=False, layout_at_a_time=None):
 	# read before the tuning override below: attempts must keep the digits off the JSON's stdout too
 	json_to_stdout = options.json_path == '-'
 	if tuning_attempt:
@@ -2345,7 +2350,7 @@ def run_passes(options, tl, process_count, notes, scan, tuning_attempt, simultan
 		# several fail), when a file it reads could not be written. The report, the JSON and the report files show
 		# them, the run exits 1, and the pass is skipped. The layout's writes are not timed: it has no times
 		failures = run_layout(file_count, file_size, directories, run_id, workers, quiet, zeros, tl, unique,
-			block_size, verify)
+			block_size, verify, layout_at_a_time)
 		if failures:
 			add_key(keys, 'layout', failures, len(workers), planned_ops=file_count * len(workers))
 		return not failures
@@ -2681,16 +2686,17 @@ def tune_simultaneous(options, tl, targets, session):
 
 def tune_for_targets(options, tl, write_target, read_target):
 	# asked once for every run of the tuning, which has at most this many processes
-	process_count, notes = check_run(options, tl, scan_run_files(options), tuning=True)
+	process_count, notes, at_a_time = check_run(options, tl, scan_run_files(options), tuning=True)
+	session = {'notes': notes, 'layout_at_a_time': at_a_time}
 	targets = {role: target for role, target in (('write', write_target), ('read', read_target)) if target}
 	options = options.replace(process_count=process_count)
 	if 'simultaneous' in options.modes:
 		# only its final run comes to files that stay, and cleans them up
-		tune_simultaneous(options, tl, targets, {'notes': notes})
+		tune_simultaneous(options, tl, targets, session)
 		return
 	try:
 		# clean up once at the end, not in each run: a read attempt would have to lay its files out again
-		tune_process_count(options.replace(cleanup=False), tl, targets, {'notes': notes})
+		tune_process_count(options.replace(cleanup=False), tl, targets, session)
 	finally:
 		if options.cleanup:
 			to_the_end(cleanup_run, options, process_count)
