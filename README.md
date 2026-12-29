@@ -208,7 +208,7 @@ options:
 
 ## Upgrading to 3.77.0 from 3.76.0
 
-The options, test files, CSV columns, JSON fields and timeline are unchanged. Where at least one file fits into the memory limit, a `read` that has to write its files first now runs as many processes as one that finds them there: 3.76.0 ran only as many as had the memory to write at the same time (7, not 11, with files of 20 MiB in a container of 400 MB), and now those take turns, which the line of the layout pass says (`11 workers, 7 at a time`). A `read simultaneous` of large files under such a limit can run fewer at its first run, as many as 3.76.0 ran from its second run on (2, not 3, with files of 170 MiB and `-bs 1m` in a container of 400 MB): 3.76.0 ran them all at first, and said that one may be killed.
+The options, test files, CSV columns, JSON fields and timeline are unchanged. Where at least one file fits into the memory limit, a `read` that has to write its files first now runs as many processes as one that finds them there: 3.76.0 ran only as many as had the memory to write at the same time (in a container of 400 MB 7, not 11, with files of 20 MiB, on a Linux with the multi-generational LRU on; on CentOS 7 13, not 30, with `-bs 1m`), and now those take turns, which the line of the layout pass says (`11 workers, 7 at a time`). A `read simultaneous` of large files under such a limit can run fewer at its first run, as many as 3.76.0 ran from its second run on (2, not 3, with files of 170 MiB and `-bs 1m` in a container of 400 MB): 3.76.0 ran them all at first, and said that one may be killed.
 
 ## Upgrading to 3.76.0 from 3.75.0
 
