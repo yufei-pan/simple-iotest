@@ -115,6 +115,17 @@ def test_a_verified_read_reports_the_files_that_it_had_no_room_to_check(run_main
         assert iotest_mod.total_failed_ops(result) == 0
 
 
+@pytest.mark.parametrize("block_size", [None, 4096])
+def test_a_verified_read_has_as_many_processes_as_the_run_that_wrote_its_files(run_main, iotest_mod, monkeypatch, memory_left, bare_workers,
+                                                                               block_size):
+    # under a limit that leaves fewer writers than readers it read files that no process had written, and exited 1
+    monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
+    memory_left(4.2 * 2**20, limited=True, kills_writers=True)
+    for mode in ("write", "read"):
+        result = run_main([mode], process_count=8, file_count=1, file_size=2**20, block_size=block_size, verify=True)
+        assert result["process_count"] == (2 if block_size is None else 3) and iotest_mod.total_failed_ops(result) == 0
+
+
 def test_a_verified_read_of_a_damaged_file_needs_no_free_space(run_main, iotest_mod, work_dir, monkeypatch):
     run_main(["write"], verify=True)
     (work_dir / "0000" / "temp_1.bin").unlink()

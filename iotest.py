@@ -2071,7 +2071,7 @@ def scan_run_files(options):
 
 def verifies_first(options):
 	# --verify asks whether the files an earlier run wrote are still there and whole: until a pass of this run has written
-	# them, a read reports one that is not, and nothing is written in its place (nor is room or memory for it needed)
+	# them, a read reports one that is not, and nothing is written in its place (nor is room for it needed)
 	return options.verify and next((mode for mode in options.modes if mode in ('write', 'read', 'random', 'comprehensive')), None) == 'read'
 
 def check_run(options, tl, scan, write_count=None, tuning=False):
@@ -2107,7 +2107,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	for note in itertools.chain(*notes):
 		tl.teelog(note, level='warning')
 
-	if verifies_first(options):
+	checks = verifies_first(options)
+	if checks:
 		scan = [(existing, 0, 0) for existing, _, _ in scan]
 	block_size = effective_block_size(options.block_size, file_size)
 	worker_needs = functools.partial(memory_per_process, buffer_size=content_size(file_size, block_size), file_count=file_count,
@@ -2122,8 +2123,9 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		return space_needed(modes, file_size, file_count, count, directories, *split(count), mountinfo, scan)
 
 	def laying_out(count):
-		# a layout pass has only the workers whose files are not there
-		return sum(1 for _, wrong, _ in scan[:count] if wrong)
+		# a layout pass has only the workers whose files are not there. A --verify that only reads writes nothing, but counts as
+		# the run that wrote its files: with fewer processes than that one it leaves some unchecked, with more it finds none for them
+		return count if checks else sum(1 for _, wrong, _ in scan[:count] if wrong)
 
 	def workers_need(count, margin=MEMORY_MARGIN):
 		# by the pass that takes the most
@@ -2154,8 +2156,9 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	if waits_in_group and unwritten(fewest) and memory_needed(fewest) > memory + swap:
 		# fewer processes do not help then: a single writer was killed as often as three or four
 		waits_in_group = False
-		tl.teeerror("The files to write do not fit into the memory limit of this container or batch job, and this Linux may kill a process "
-			"(exit code -9) sooner than it waits for the disk. Give a higher limit or a smaller -fs.")
+		if not checks:
+			tl.teeerror("The files to write do not fit into the memory limit of this container or batch job, and this Linux may kill a process "
+				"(exit code -9) sooner than it waits for the disk. Give a higher limit or a smaller -fs.")
 	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
 	if memory_needed(process_count) > memory + swap:
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
