@@ -1617,8 +1617,30 @@ def worker_memory():
 	# 20.5 MiB; and it takes up to 3.5 MiB to generate its data (GEN_CHUNK)
 	return (24 if multiprocessing.get_start_method() == 'spawn' else 8) * 2**20
 
+def shared_memory():
+	# what a run takes once, whatever its number of workers: this process grows, and Python's fork server (the default on
+	# Linux from 3.14 on) is a process with iotest loaded, beside a helper. By how much a container's memory grew with 2 to 16
+	# workers, less what grew with their number (Python 3.6 to 3.14, 2026-12-28): 1 to 11 MiB forked, 12 spawned, 25 to 32 with
+	# the fork server, 38 with numpy
+	return {'forkserver': 40, 'spawn': 12}.get(multiprocessing.get_start_method(), 8) * 2**20
+
 # the data buffers are counted a fifth larger than they are, so that a run which just fits leaves the others some memory
 MEMORY_MARGIN = 1.2
+
+# so much of the files being written waits in memory for the disk at the most, where limit_kills_writers(): in containers of
+# 500 MB to 4 GB, 4 to 12 dd of 3.6 to 5 GB together were killed below 1.5 GB and not from there on (Linux 7.0 and 7.3,
+# disks of 0.1 to 2 GB/s, 2026-12-28)
+MOST_UNWRITTEN = 2**31
+
+def limit_kills_writers():
+	# whether Linux, at a control group's limit, kills a process sooner than it waits until the disk has what was written,
+	# which it cannot drop before. It does with its multi-generational LRU, which some distributions turn on: a container of
+	# 100 MB lost a single dd of 200 MB (Linux 7.0). On 6.12 processes were killed with it, on XFS and ext4, and not without it
+	try:
+		with open('/sys/kernel/mm/lru_gen/enabled') as f:
+			return bool(int(f.read(), 16) & 1)
+	except (OSError, ValueError):
+		return False
 
 def memory_per_process(modes, buffer_size, file_count, timeline=False, read_size=None, margin=MEMORY_MARGIN):
 	# a worker by itself and its data buffers (file content of buffer_size, read buffers of read_size, by default the same),
@@ -2087,32 +2109,54 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		timeline=options.timeline, read_size=block_size or file_size)
 	in_memory = [d for d in dict.fromkeys(directories) if is_on(d, MEMORY_FILESYSTEMS, mountinfo)]
 
-	def space(count):
+	def split(count):
 		# while a tuning looks for the split, all but one can be of either role
-		writers, readers = (count - 1, count - 1) if tuning else simultaneous_split(count, write_count)
-		return space_needed(modes, file_size, file_count, count, directories, writers, readers, mountinfo, scan)
+		return (count - 1, count - 1) if tuning else simultaneous_split(count, write_count)
+
+	def space(count):
+		return space_needed(modes, file_size, file_count, count, directories, *split(count), mountinfo, scan)
+
+	def laying_out(count):
+		# a layout pass has only the workers whose files are not there
+		return sum(1 for _, wrong, _ in scan[:count] if wrong)
 
 	def workers_need(count, margin=MEMORY_MARGIN):
-		# by the pass that takes the most (a layout pass has only the workers whose files are not there)
-		laying_out = sum(1 for _, wrong, _ in scan[:count] if wrong)
-		return max(count * worker_needs(modes, margin=margin), laying_out * worker_needs([*modes, 'layout'], margin=margin))
+		# by the pass that takes the most
+		return max(count * worker_needs(modes, margin=margin), laying_out(count) * worker_needs([*modes, 'layout'], margin=margin))
 
 	def files_in_memory(count):
 		needed = space(count)[0] if in_memory else {}
 		return sum(needed[d] for d in in_memory)
 
+	def unwritten(count):
+		# what waits for the disk when all that write at a time do (each syncs a file before its next one)
+		writers = count if any(mode in ('write', 'random', 'comprehensive') for mode in modes) else max(laying_out(count),
+			*(split(count) if 'simultaneous' in modes else (0,)))
+		return min(writers * file_size, MOST_UNWRITTEN)
+
 	def memory_needed(count):
-		return workers_need(count) + files_in_memory(count)
+		needed = workers_need(count)
+		if waits_in_group:
+			# in the place of the margin
+			needed = max(needed, workers_need(count, margin=1) + unwritten(count))
+		return shared_memory() + needed + files_in_memory(count)
 
 	memory, swap, limited = available_memory(mountinfo)
+	# simultaneous mode keeps a writer and a reader
+	fewest = 2 if 'simultaneous' in modes else 1
+	# the files that wait for the disk count against a group's limit, but not those that never do, nor ZFS's
+	waits_in_group = limited and limit_kills_writers() and not all(is_on(d, (*MEMORY_FILESYSTEMS, 'zfs'), mountinfo) for d in directories)
+	if waits_in_group and unwritten(fewest) and memory_needed(fewest) > memory + swap:
+		# fewer processes do not help then: a single writer was killed as often as three or four
+		waits_in_group = False
+		tl.teeerror("The files to write do not fit into the memory limit of this container or batch job, and this Linux may kill a process "
+			"(exit code -9) sooner than it waits for the disk. Give a higher limit or a smaller -fs.")
 	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
 	if memory_needed(process_count) > memory + swap:
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
 		tl.teeerror(f"Physical available memory: {format_bytes(memory)}B{of_what}")
 		tl.teeerror(f"Swap available memory: {format_bytes(swap)}B")
 		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
-		# simultaneous mode keeps a writer and a reader
-		fewest = 2 if 'simultaneous' in modes else 1
 		# refused is only what cannot go well: what is in use now may make room (macOS swaps), but not beyond the whole machine, or
 		# a limit. Nor for test files that stay in memory: they are no process's, so the OOM killer would end others for them
 		files = files_in_memory(fewest)
@@ -2133,7 +2177,6 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	# one that ran out of open files halfway through starting its workers ended in tracebacks, multiprocessing's own among them
 	fitting_count = allow_open_files(process_count)
 	if fitting_count < process_count:
-		fewest = 2 if 'simultaneous' in modes else 1
 		if fitting_count < fewest:
 			tl.teeerror(f"The limit on open files (ulimit -n) has no room for {fewest} process{'es' if fewest > 1 else ''}. "
 				"Nothing was written. Raise the hard limit (ulimit -Hn).")
