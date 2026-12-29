@@ -160,7 +160,7 @@ def test_a_run_that_cannot_fit_is_refused(run_main, iotest_mod, work_dir, monkey
 
 @pytest.mark.parametrize("swap", [0, 32 * MiB])
 def test_a_run_that_the_machine_has_the_memory_for_is_warned_not_refused(run_main, iotest_mod, monkeypatch, memory_left, rec_tl, swap):
-    # what is in use now may make room: a Mac swaps, and Linux does not count ZFS's cache as available
+    # what is in use now may make room: a Mac swaps
     monkeypatch.setattr(iotest_mod, "whole_memory", lambda: GiB)
     sleeps = memory_left(1 * MiB, swap)
     result = run_main(["write"], process_count=4, file_size=8 * MiB, tl=rec_tl)
@@ -232,14 +232,30 @@ def test_this_linux_says_what_it_has(iotest_mod):
     assert 0 < memory < iotest_mod.whole_memory() < math.inf and swap >= 0
 
 
+# as ZFS shows it
+ARCSTATS = """24 1 0x01 148 40256 10304121892 279913600155055
+name                            type data
+hits                            4    0
+c                               4    900000
+c_min                           4    {smallest}
+size                            4    {size}
+"""
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="opens a file in the place of Linux's")
-def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path):
-    # neither what is free without the caches, nor the swap that is there in all
-    meminfo = tmp_path / "meminfo"
+@pytest.mark.parametrize("arcstats,zfs", [
+    (None, 0), (ARCSTATS.format(size=800000, smallest=300000), 500000), (ARCSTATS.format(size=7680, smallest=300000), 0), ("something else\n", 0)])
+def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path, arcstats, zfs):
+    # neither what is free without the caches, nor the swap that is there in all; and what ZFS can give back of its cache, which
+    # Linux counts as used
+    meminfo, arc = tmp_path / "meminfo", tmp_path / "arcstats"
     meminfo.write_text("MemTotal: 900 kB\nMemFree: 100 kB\nMemAvailable: 500 kB\nSwapTotal: 800 kB\nSwapFree: 700 kB\nHugePages_Total: 0\n")
+    if arcstats is not None:
+        arc.write_text(arcstats)
+    fakes = {"/proc/meminfo": str(meminfo), "/proc/spl/kstat/zfs/arcstats": str(arc)}
     monkeypatch.setattr(iotest_mod.sys, "platform", "linux")
-    monkeypatch.setattr(iotest_mod, "open", lambda path: open(str(meminfo) if path == "/proc/meminfo" else path), raising=False)
-    assert iotest_mod.read_meminfo() == (500 * 1024, 700 * 1024)
+    monkeypatch.setattr(iotest_mod, "open", lambda path: open(fakes.get(path, path)), raising=False)
+    assert iotest_mod.read_meminfo() == (500 * 1024 + zfs, 700 * 1024)
 
 
 def test_a_worker_counts_beside_its_test_data(iotest_mod):

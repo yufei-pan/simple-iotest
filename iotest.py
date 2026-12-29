@@ -1638,6 +1638,16 @@ def mac_free_memory(vm_stat):
 	page_size = int(re.search(r'page size of (\d+) bytes', vm_stat).group(1))
 	return page_size * sum(map(int, re.findall(r'^(?:Pages free|Pages purgeable|File-backed pages):\s+(\d+)', vm_stat, re.MULTILINE)))
 
+def zfs_cache():
+	# what ZFS gives back of its own cache (the ARC) when others need memory: all but its smallest size. Linux counts it as used.
+	# With 3.1 GiB of 3.8 in it, 55 runs that took nearly all of that lost no process (ZFS 2.1, Linux 6.1, 2026-12-28)
+	try:
+		with open('/proc/spl/kstat/zfs/arcstats') as f:
+			sizes = {name: value for name, *_, value in map(str.split, f)}
+		return max(int(sizes['size']) - int(sizes['c_min']), 0)
+	except (OSError, ValueError, KeyError):
+		return 0
+
 def read_meminfo():
 	# (memory, swap) in bytes that this host has left; (math.inf, 0) where it does not say (Windows)
 	try:
@@ -1647,7 +1657,7 @@ def read_meminfo():
 			return mac_free_memory(vm_stat.stdout), 0
 		with open('/proc/meminfo') as f:
 			sizes = {name: int(size.split()[0]) * 1024 for name, _, size in (line.partition(':') for line in f)}
-		return sizes['MemAvailable'], sizes['SwapFree']
+		return sizes['MemAvailable'] + zfs_cache(), sizes['SwapFree']
 	except (OSError, subprocess.SubprocessError, AttributeError, KeyError):
 		return math.inf, 0
 
@@ -2103,9 +2113,8 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
 		# simultaneous mode keeps a writer and a reader
 		fewest = 2 if 'simultaneous' in modes else 1
-		# refused is only what cannot go well: what is in use now may make room (macOS swaps; ZFS's cache, which Linux does not
-		# count as available, shrinks), but not beyond the whole machine, or a limit. Nor for test files that stay in memory: they
-		# are no process's, so the OOM killer would end others for them
+		# refused is only what cannot go well: what is in use now may make room (macOS swaps), but not beyond the whole machine, or
+		# a limit. Nor for test files that stay in memory: they are no process's, so the OOM killer would end others for them
 		files = files_in_memory(fewest)
 		if workers_need(fewest, margin=1) + files > (memory if limited or files else whole_memory()) + swap:
 			room = 'what that limit leaves' if limited else 'the memory that is left' if files else 'all the memory of this machine'
