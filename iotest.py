@@ -48,8 +48,8 @@ try:
 except ImportError:
 	numpy_available = False
 
-version = '3.75.0'
-COMMIT_DATE = '2026-12-28'
+version = '3.76.0'
+COMMIT_DATE = '2026-12-29'
 __version__ = version
 
 # --------------------------------
@@ -1617,8 +1617,30 @@ def worker_memory():
 	# 20.5 MiB; and it takes up to 3.5 MiB to generate its data (GEN_CHUNK)
 	return (24 if multiprocessing.get_start_method() == 'spawn' else 8) * 2**20
 
+def shared_memory():
+	# what a run takes once, whatever its number of workers: this process grows, and Python's fork server (the default on
+	# Linux from 3.14 on) is a process with iotest loaded, beside a helper. By how much a container's memory grew with 2 to 16
+	# workers, less what grew with their number (Python 3.6 to 3.14, 2026-12-28): 1 to 11 MiB forked, 12 spawned, 25 to 32 with
+	# the fork server, 38 with numpy
+	return {'forkserver': 40, 'spawn': 12}.get(multiprocessing.get_start_method(), 8) * 2**20
+
 # the data buffers are counted a fifth larger than they are, so that a run which just fits leaves the others some memory
 MEMORY_MARGIN = 1.2
+
+# so much of the files being written waits in memory for the disk at the most, where limit_kills_writers(): in containers of
+# 500 MB to 4 GB, 4 to 12 dd of 3.6 to 5 GB together were killed below 1.5 GB and not from there on (Linux 7.0 and 7.3,
+# disks of 0.1 to 2 GB/s, 2026-12-28)
+MOST_UNWRITTEN = 1500 * 10**6
+
+def limit_kills_writers():
+	# whether Linux, at a control group's limit, kills a process sooner than it waits until the disk has what was written,
+	# which it cannot drop before. It does with its multi-generational LRU, which some distributions turn on: a container of
+	# 100 MB lost a single dd of 200 MB (Linux 7.0). On 6.12 processes were killed with it, on XFS and ext4, and not without it
+	try:
+		with open('/sys/kernel/mm/lru_gen/enabled') as f:
+			return bool(int(f.read(), 16) & 1)
+	except (OSError, ValueError):
+		return False
 
 def memory_per_process(modes, buffer_size, file_count, timeline=False, read_size=None, margin=MEMORY_MARGIN):
 	# a worker by itself and its data buffers (file content of buffer_size, read buffers of read_size, by default the same),
@@ -1638,6 +1660,30 @@ def mac_free_memory(vm_stat):
 	page_size = int(re.search(r'page size of (\d+) bytes', vm_stat).group(1))
 	return page_size * sum(map(int, re.findall(r'^(?:Pages free|Pages purgeable|File-backed pages):\s+(\d+)', vm_stat, re.MULTILINE)))
 
+def in_lxc():
+	# whether /proc/meminfo is an LXC container's own (lxcfs is mounted on it): what its limit leaves, which its control groups may
+	# not show (Proxmox sets it one above them). ZFS's figures are the whole host's there
+	return os.path.ismount('/proc/meminfo')
+
+def in_user_namespace():
+	# as in an unprivileged LXC container, and in Docker inside one: there /proc/meminfo is the whole host's, and nothing shows the limit
+	# around it
+	try:
+		with open('/proc/self/uid_map') as f:
+			return f.read().split() != ['0', '0', str(2**32 - 1)]
+	except OSError:
+		return False
+
+def zfs_cache():
+	# what ZFS gives back of its own cache (the ARC) when others need memory: all but its smallest size. Linux counts it as used.
+	# With 3.1 GiB of 3.8 in it, 55 runs that took nearly all of that lost no process (ZFS 2.1, Linux 6.1, 2026-12-28)
+	try:
+		with open('/proc/spl/kstat/zfs/arcstats') as f:
+			sizes = {name: value for name, *_, value in map(str.split, f)}
+		return max(int(sizes['size']) - int(sizes['c_min']), 0)
+	except (OSError, ValueError, KeyError):
+		return 0
+
 def read_meminfo():
 	# (memory, swap) in bytes that this host has left; (math.inf, 0) where it does not say (Windows)
 	try:
@@ -1647,7 +1693,7 @@ def read_meminfo():
 			return mac_free_memory(vm_stat.stdout), 0
 		with open('/proc/meminfo') as f:
 			sizes = {name: int(size.split()[0]) * 1024 for name, _, size in (line.partition(':') for line in f)}
-		return sizes['MemAvailable'], sizes['SwapFree']
+		return sizes['MemAvailable'] + (0 if in_lxc() or in_user_namespace() else zfs_cache()), sizes['SwapFree']
 	except (OSError, subprocess.SubprocessError, AttributeError, KeyError):
 		return math.inf, 0
 
@@ -1697,7 +1743,7 @@ def available_memory(mountinfo_lines):
 	# (memory, swap, limited) for this run: the bytes that the host has left, or those that a control group leaves of its
 	# limit where they are fewer, and whether they are
 	memory, swap = read_meminfo()
-	limited = False
+	limited = in_lxc()
 	for folder in memory_cgroups(mountinfo_lines):
 		try:
 			with open(os.path.join(folder, 'memory.stat')) as f:
@@ -2077,35 +2123,73 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 		timeline=options.timeline, read_size=block_size or file_size)
 	in_memory = [d for d in dict.fromkeys(directories) if is_on(d, MEMORY_FILESYSTEMS, mountinfo)]
 
-	def space(count):
+	def split(count):
 		# while a tuning looks for the split, all but one can be of either role
-		writers, readers = (count - 1, count - 1) if tuning else simultaneous_split(count, write_count)
-		return space_needed(modes, file_size, file_count, count, directories, writers, readers, mountinfo, scan)
+		return (count - 1, count - 1) if tuning else simultaneous_split(count, write_count)
+
+	def space(count):
+		return space_needed(modes, file_size, file_count, count, directories, *split(count), mountinfo, scan)
+
+	def laying_out(count):
+		# a layout pass has only the workers whose files are not there
+		return sum(1 for _, wrong, _ in scan[:count] if wrong)
 
 	def workers_need(count, margin=MEMORY_MARGIN):
-		# by the pass that takes the most (a layout pass has only the workers whose files are not there)
-		laying_out = sum(1 for _, wrong, _ in scan[:count] if wrong)
-		return max(count * worker_needs(modes, margin=margin), laying_out * worker_needs([*modes, 'layout'], margin=margin))
+		# by the pass that takes the most
+		return max(count * worker_needs(modes, margin=margin), laying_out(count) * worker_needs([*modes, 'layout'], margin=margin))
 
 	def files_in_memory(count):
 		needed = space(count)[0] if in_memory else {}
 		return sum(needed[d] for d in in_memory)
 
+	def unwritten(count):
+		# what waits for the disk when all that write at a time do (each syncs a file before its next one)
+		writers = count if any(mode in ('write', 'random', 'comprehensive') for mode in modes) else max(laying_out(count),
+			*(split(count) if 'simultaneous' in modes else (0,)))
+		return min(writers * file_size, MOST_UNWRITTEN)
+
 	def memory_needed(count):
-		return workers_need(count) + files_in_memory(count)
+		needed = workers_need(count)
+		if waits_in_group:
+			# in the place of the margin
+			needed = max(needed, workers_need(count, margin=1) + unwritten(count))
+		return taken_once + needed + files_in_memory(count)
+
+	def fitting():
+		# as many as fit: a smaller count runs the same first workers, on the same files
+		return next((count for count in range(process_count, fewest, -1) if memory_needed(count) <= memory + swap), fewest)
 
 	memory, swap, limited = available_memory(mountinfo)
+	taken_once = shared_memory()
+	# simultaneous mode keeps a writer and a reader
+	fewest = 2 if 'simultaneous' in modes else 1
+	# the files that wait for the disk count against a group's limit, but not those that never do, nor ZFS's
+	waits_in_group = limited and limit_kills_writers() and not all(is_on(d, (*MEMORY_FILESYSTEMS, 'zfs'), mountinfo) for d in directories)
+	if waits_in_group and memory_needed(fewest) > memory + swap:
+		# fewer processes do not help then: a single writer was killed as often as three or four
+		waits_in_group = False
+		# said only where the files are what does not fit: without them the run does
+		if memory_needed(fewest) <= memory + swap:
+			tl.teeerror("The files to write do not fit into the memory limit of this container or batch job, and this Linux may kill a process "
+				"(exit code -9) sooner than it waits for the disk. Give a higher limit or a smaller -fs.")
+	if options.verify:
+		# a --verify that only reads looks for the files of as many processes as it has room for, and nothing on the disk says how many
+		# those that wrote had: neither may have fewer for what the other does not count, nor fewer than until 3.75.0
+		safe = fitting() if waits_in_group and unwritten(process_count) else process_count
+		taken_once, waits_in_group = 0, False
+		if safe < fitting():
+			tl.teeerror("Under the memory limit of this container or batch job, this Linux may kill a process (exit code -9) sooner than it waits "
+				"for the disk. With --verify the number of processes is not lowered for that, as a later read of the files goes by it. "
+				f"To avoid it, give -pc {safe}, and the same to any later read of files that it leaves.")
 	of_what = ' (what the memory limit of this container or batch job leaves)' if limited else ''
 	if memory_needed(process_count) > memory + swap:
 		tl.teeerror("Estimated total memory usage is more than the all available memory to use.")
 		tl.teeerror(f"Physical available memory: {format_bytes(memory)}B{of_what}")
 		tl.teeerror(f"Swap available memory: {format_bytes(swap)}B")
-		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B")
-		# simultaneous mode keeps a writer and a reader
-		fewest = 2 if 'simultaneous' in modes else 1
-		# refused is only what cannot go well: what is in use now may make room (macOS swaps; ZFS's cache, which Linux does not
-		# count as available, shrinks), but not beyond the whole machine, or a limit. Nor for test files that stay in memory: they
-		# are no process's, so the OOM killer would end others for them
+		with_files = ' (the files being written count under this limit)' if waits_in_group and unwritten(process_count) else ''
+		tl.teeerror(f"Estimated total memory usage: {format_bytes(memory_needed(process_count))}B{with_files}")
+		# refused is only what cannot go well: what is in use now may make room (macOS swaps), but not beyond the whole machine, or
+		# a limit. Nor for test files that stay in memory: they are no process's, so the OOM killer would end others for them
 		files = files_in_memory(fewest)
 		if workers_need(fewest, margin=1) + files > (memory if limited or files else whole_memory()) + swap:
 			room = 'what that limit leaves' if limited else 'the memory that is left' if files else 'all the memory of this machine'
@@ -2115,8 +2199,7 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 				"Reduce -fs or -fc, or give -bs (such as -bs 1m), with which a process holds far less than a file."
 				if block_size is None else "Reduce -bs or -fc."))
 			sys.exit(1)
-		# as many as fit: a smaller count runs the same first workers, on the same files
-		fitting_count = next((count for count in range(process_count, fewest, -1) if memory_needed(count) <= memory + swap), fewest)
+		fitting_count = fitting()
 		# the fewest a mode can run with may be the count it already has
 		if fitting_count < process_count:
 			process_count = fitting_count
@@ -2124,7 +2207,6 @@ def check_run(options, tl, scan, write_count=None, tuning=False):
 	# one that ran out of open files halfway through starting its workers ended in tracebacks, multiprocessing's own among them
 	fitting_count = allow_open_files(process_count)
 	if fitting_count < process_count:
-		fewest = 2 if 'simultaneous' in modes else 1
 		if fitting_count < fewest:
 			tl.teeerror(f"The limit on open files (ulimit -n) has no room for {fewest} process{'es' if fewest > 1 else ''}. "
 				"Nothing was written. Raise the hard limit (ulimit -Hn).")

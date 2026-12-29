@@ -160,7 +160,7 @@ def test_a_run_that_cannot_fit_is_refused(run_main, iotest_mod, work_dir, monkey
 
 @pytest.mark.parametrize("swap", [0, 32 * MiB])
 def test_a_run_that_the_machine_has_the_memory_for_is_warned_not_refused(run_main, iotest_mod, monkeypatch, memory_left, rec_tl, swap):
-    # what is in use now may make room: a Mac swaps, and Linux does not count ZFS's cache as available
+    # what is in use now may make room: a Mac swaps
     monkeypatch.setattr(iotest_mod, "whole_memory", lambda: GiB)
     sleeps = memory_left(1 * MiB, swap)
     result = run_main(["write"], process_count=4, file_size=8 * MiB, tl=rec_tl)
@@ -232,14 +232,37 @@ def test_this_linux_says_what_it_has(iotest_mod):
     assert 0 < memory < iotest_mod.whole_memory() < math.inf and swap >= 0
 
 
+# as ZFS shows it
+ARCSTATS = """24 1 0x01 148 40256 10304121892 279913600155055
+name                            type data
+hits                            4    0
+c                               4    900000
+c_min                           4    {smallest}
+size                            4    {size}
+"""
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="opens a file in the place of Linux's")
-def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path):
-    # neither what is free without the caches, nor the swap that is there in all
-    meminfo = tmp_path / "meminfo"
+@pytest.mark.parametrize("arcstats,zfs,lxc,first_user", [
+    (None, 0, False, 0), (ARCSTATS.format(size=800000, smallest=300000), 500000, False, 0),
+    (ARCSTATS.format(size=7680, smallest=300000), 0, False, 0), ("something else\n", 0, False, 0),
+    (ARCSTATS.format(size=800000, smallest=300000), 0, True, 0), (ARCSTATS.format(size=800000, smallest=300000), 0, False, 100000)],
+    ids=["no ZFS", "a full cache", "an empty one", "not what it knows", "an LXC container, which sees the cache of the whole host",
+         "Docker inside an LXC container, whose limit nothing shows"])
+def test_what_linux_has_left(iotest_mod, monkeypatch, tmp_path, arcstats, zfs, lxc, first_user):
+    # neither what is free without the caches, nor the swap that is there in all; and what ZFS can give back of its cache, which
+    # Linux counts as used
+    meminfo, arc, users = tmp_path / "meminfo", tmp_path / "arcstats", tmp_path / "uid_map"
+    users.write_text("%10d %10d %10d\n" % (0, first_user, 65536 if first_user else 4294967295))
     meminfo.write_text("MemTotal: 900 kB\nMemFree: 100 kB\nMemAvailable: 500 kB\nSwapTotal: 800 kB\nSwapFree: 700 kB\nHugePages_Total: 0\n")
+    if arcstats is not None:
+        arc.write_text(arcstats)
+    fakes = {"/proc/meminfo": str(meminfo), "/proc/spl/kstat/zfs/arcstats": str(arc), "/proc/self/uid_map": str(users)}
+    # lxcfs is mounted on it there
+    monkeypatch.setattr(iotest_mod.os.path, "ismount", lambda path: lxc and path == "/proc/meminfo")
     monkeypatch.setattr(iotest_mod.sys, "platform", "linux")
-    monkeypatch.setattr(iotest_mod, "open", lambda path: open(str(meminfo) if path == "/proc/meminfo" else path), raising=False)
-    assert iotest_mod.read_meminfo() == (500 * 1024, 700 * 1024)
+    monkeypatch.setattr(iotest_mod, "open", lambda path: open(fakes.get(path, path)), raising=False)
+    assert iotest_mod.read_meminfo() == (500 * 1024 + zfs, 700 * 1024)
 
 
 def test_a_worker_counts_beside_its_test_data(iotest_mod):
@@ -259,7 +282,7 @@ def control_groups(iotest_mod, monkeypatch, tmp_path):
     """Makes this process's control groups: lines of its /proc/self/cgroup, mountinfo lines (their {point} is the folder below
     which the groups are) and {folder: {file: content}}; the host has 64 GiB of memory and 16 GiB of swap left. Returns the
     answer of available_memory()."""
-    def _groups(cgroup_lines, mount_lines, groups, root="/"):
+    def _groups(cgroup_lines, mount_lines, groups, root="/", lxc=False):
         for folder, files in groups.items():
             (tmp_path / folder).mkdir(parents=True, exist_ok=True)
             for name, content in files.items():
@@ -270,6 +293,7 @@ def control_groups(iotest_mod, monkeypatch, tmp_path):
         monkeypatch.setattr(iotest_mod, "open", lambda path, *a, **k: real_open(own if path == "/proc/self/cgroup" else path, *a, **k),
                             raising=False)
         monkeypatch.setattr(iotest_mod, "read_meminfo", lambda: (64 * GiB, 16 * GiB))
+        monkeypatch.setattr(iotest_mod, "in_lxc", lambda: lxc, raising=False)
         return iotest_mod.available_memory([line.format(point=tmp_path, root=root) for line in mount_lines])
 
     return _groups
@@ -288,6 +312,12 @@ def v1(limit, usage, memsw_limit=V1_NO_LIMIT, memsw_usage=0, cache=0):
 
 
 posix_paths = pytest.mark.skipif(sys.platform == "win32", reason="control groups are Linux's")
+
+
+@posix_paths
+def test_what_an_lxc_container_has_left_is_what_its_limit_leaves(control_groups):
+    # Proxmox sets it on a group above those that the container sees
+    assert control_groups(["0::/"], [V2_MOUNT], {"": v2("max", GiB)}, lxc=True) == (64 * GiB, 16 * GiB, True)
 
 
 @posix_paths
@@ -386,6 +416,131 @@ def test_test_files_that_cannot_stay_in_memory_are_refused(run_main, iotest_mod,
     assert stop.value.code == 1
     assert any("whose test files stay in memory" in m and "Reduce -fs or -fc." in m for m in rec_tl.printed)
     assert not list(work_dir.rglob("temp_*"))
+
+
+@pytest.mark.parametrize("method,most", [("fork", 8), ("forkserver", 40), ("spawn", 12)])
+def test_a_run_counts_what_it_takes_once(iotest_mod, monkeypatch, method, most):
+    # with Python 3.14's fork server a container of 200 MB lost processes, the main one too, to -fs 5m: nobody counted the server
+    monkeypatch.setattr(iotest_mod.multiprocessing, "get_start_method", lambda: method)
+    assert iotest_mod.shared_memory() == most * MiB
+
+
+def test_what_a_run_takes_once_leaves_less_for_its_workers(run_main, iotest_mod, monkeypatch, memory_left, bare_workers):
+    memory_left(40 * MiB + 2.5 * iotest_mod.memory_per_process(["write"], 1024, 1))
+    monkeypatch.setattr(iotest_mod, "shared_memory", lambda: 40 * MiB, raising=False)
+    assert run_main(["write"], process_count=6)["process_count"] == 2
+    # an estimate on the safe side is no reason to refuse a run
+    memory_left(20 * MiB, limited=True)
+    assert run_main(["write"], process_count=6)["process_count"] == 1
+
+
+@pytest.mark.parametrize("content,kills", [("0x0007\n", True), ("0x0001\n", True), ("0x0006\n", False), ("0x0000\n", False), (None, False)])
+def test_whether_a_limit_kills_who_writes(iotest_mod, monkeypatch, tmp_path, content, kills):
+    # the first bit is the kernel's main switch; no such file before Linux 6.1, or built without it
+    switch = tmp_path / "enabled"
+    if content is not None:
+        switch.write_text(content)
+    monkeypatch.setattr(iotest_mod, "open", lambda path: open(str(switch) if path == "/sys/kernel/mm/lru_gen/enabled" else path), raising=False)
+    assert iotest_mod.limit_kills_writers() is kills
+
+
+@pytest.mark.parametrize("modes,limited,kills_writers,process_count", [
+    # each holds a file, and as much of it waits for the disk
+    (["write"], True, True, 5),
+    # Linux waits for the disk; or no limit but the machine's
+    (["write"], True, False, 8), (["write"], False, True, 8),
+    # two files and one that waits, in the place of the margin of a fifth
+    (["random"], True, True, 3), (["random"], True, False, 4),
+    # half of them write
+    (["simultaneous"], True, True, 6),
+    # a layout pass comes before it, and the last three have their files
+    (["read"], True, True, 8), (["read", "write"], True, True, 5),
+    # nothing is written
+    (["index"], True, True, 8), (["benchmark"], True, True, 8),
+])
+def test_files_that_wait_for_the_disk_count_against_a_limit(run_main, iotest_mod, work_dir, memory_left, bare_workers, modes, limited,
+                                                            kills_writers, process_count):
+    # 3.75.0 lost a process in one of three runs that just fit into a container of 400 MB
+    if "read" in modes:
+        run_main(["write"], process_count=8, file_size=MiB)
+        for counter in range(2):
+            (work_dir / f"{counter:04d}" / "temp_1.bin").unlink()
+    memory_left(10.1 * MiB, limited=limited, kills_writers=kills_writers)
+    result = run_main(modes, process_count=8, file_size=MiB)
+    assert result["process_count"] == process_count
+
+
+def test_no_more_of_the_files_waits_than_linux_lets(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl):
+    # 8 files of 1 MiB with 4 KiB blocks: 2 MiB of them, beside 8 pools of 68 KiB
+    monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
+    monkeypatch.setattr(iotest_mod, "MOST_UNWRITTEN", 2 * MiB, raising=False)
+    memory_left(2.7 * MiB, limited=True, kills_writers=True)
+    assert run_main(["write"], process_count=8, file_size=MiB, block_size=4096, tl=rec_tl)["process_count"] == 8
+    assert not any("files to write" in m for m in rec_tl.printed)
+
+
+def test_no_more_than_a_gigabyte_and_a_half_of_the_files_counts(iotest_mod, work_dir, monkeypatch, memory_left, bare_workers, rec_tl):
+    # nothing was killed from 1.5 GB of files on: with 2 GiB counted, one of these eight processes was started
+    memory_left(1800 * MiB, limited=True, kills_writers=True)
+    # 8 GiB of files that are never written
+    monkeypatch.setattr(iotest_mod, "check_free_space", lambda *args: True)
+    options = iotest_mod.RunOptions(file_size=GiB, file_count=1, process_count=8, directories=str(work_dir), modes=["write"], block_size=MiB,
+        zeros=True)
+    assert iotest_mod.check_run(options, rec_tl, iotest_mod.scan_run_files(options))[0] == 8
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_a_file_that_does_not_fit_into_the_limit_is_said_and_lowers_nothing(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl,
+                                                                            verify):
+    # a container of 200 MB lost its only writer of a file of 300 MB in 9 of 10 runs, and one of four in 6 of 10
+    monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
+    memory_left(0.9 * MiB, limited=True, kills_writers=True)
+    assert run_main(["write"], process_count=8, file_size=MiB, block_size=4096, verify=verify, tl=rec_tl)["process_count"] == 8
+    assert [m[:22] for m in rec_tl.printed if "this Linux may kill" in m] == ["The files to write do "]
+
+
+@pytest.mark.parametrize("kills_writers", [True, False])
+def test_a_lowered_count_says_that_the_files_count(run_main, memory_left, bare_workers, rec_tl, kills_writers):
+    memory_left(5 * MiB, limited=True, kills_writers=kills_writers)
+    run_main(["write"], process_count=8, file_size=MiB, tl=rec_tl)
+    total = next(m for m in rec_tl.printed if m.startswith("Estimated total memory usage: "))
+    assert total.endswith(" (the files being written count under this limit)") is kills_writers
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_a_lowered_count_of_a_read_says_nothing_of_files_being_written(run_main, memory_left, bare_workers, rec_tl, verify):
+    # all are there; a verified read writes none that is not
+    run_main(["write"], process_count=2 if verify else 8, file_size=MiB, verify=verify)
+    memory_left(5 * MiB, limited=True, kills_writers=True)
+    run_main(["read"], process_count=8, file_size=MiB, verify=verify, tl=rec_tl)
+    total = next(m for m in rec_tl.printed if m.startswith("Estimated total memory usage: "))
+    assert total.endswith("B")
+
+
+def test_a_verified_read_of_files_that_are_gone_says_nothing_of_files_to_write(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl):
+    monkeypatch.setattr(iotest_mod, "CHUNK_POOL_SIZE", 64 * 1024)
+    memory_left(0.9 * MiB, limited=True, kills_writers=True)
+    run_main(["read"], file_size=MiB, block_size=4096, verify=True, tl=rec_tl)
+    assert not any("files to write" in m for m in rec_tl.printed)
+
+
+def test_a_run_that_does_not_fit_without_its_files_says_nothing_about_them(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl):
+    # a file of 1 MiB under a limit of 64 MB on Python 3.14: what a run takes once is more than it leaves, not the file
+    memory_left(30 * MiB, limited=True, kills_writers=True)
+    monkeypatch.setattr(iotest_mod, "shared_memory", lambda: 40 * MiB, raising=False)
+    assert run_main(["write"], file_size=MiB, tl=rec_tl)["process_count"] == 1
+    assert any(m.startswith("Estimated total memory usage is more than") for m in rec_tl.printed)
+    assert not any("files to write" in m for m in rec_tl.printed)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="parses Linux /proc/self/mountinfo with POSIX paths")
+@pytest.mark.parametrize("fstype,process_count", [("zfs", 8), ("tmpfs", 4), ("ext4", 5)])
+def test_only_files_in_the_page_cache_wait_there(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers, fstype, process_count):
+    # ZFS keeps what it writes in a cache that no control group counts; what is on a tmpfs stays there, and counts as before
+    lines = ["36 1 0:50 / / rw - ext4 /dev/sda1 rw", f"37 36 0:51 / {os.path.realpath(work_dir)} rw - {fstype} none rw"]
+    memory_left(10.1 * MiB, limited=True, kills_writers=True)
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
+    assert run_main(["write"], process_count=8, file_size=MiB)["process_count"] == process_count
 
 
 @pytest.mark.parametrize("use_numpy", [False, True])
@@ -705,3 +860,30 @@ def test_index_only_run_is_not_cut_for_buffers_it_never_holds(run_main, iotest_m
     memory_left(int(4 * per_process) + 1)
     result = run_main(["index"], process_count=4, file_count=10, file_size=64 * MiB)
     assert result["process_count"] == 4
+
+
+@pytest.mark.parametrize("modes,files_there,memory,process_count", [
+    # the layout pass writes every file, and they wait as any other write does
+    (["read"], 0, 10.1, 5),
+    # comprehensive writes too, and its files are not laid out before
+    (["comprehensive"], 0, 10.1, 3),
+    # nothing is written: the margin of a fifth stays
+    (["read"], 8, 9, 7),
+    # random over files that are there writes as well: no layout pass counts its writers
+    (["random"], 8, 10.1, 3),
+])
+def test_who_writes_under_a_limit(run_main, work_dir, memory_left, bare_workers, modes, files_there, memory, process_count):
+    if files_there:
+        run_main(["write"], process_count=files_there, file_size=MiB)
+    memory_left(memory * MiB, limited=True, kills_writers=True)
+    assert run_main(modes, process_count=8, file_size=MiB)["process_count"] == process_count
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="parses Linux /proc/self/mountinfo with POSIX paths")
+def test_one_directory_in_the_page_cache_is_enough(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers):
+    second = work_dir.parent / "second"
+    second.mkdir()
+    lines = ["36 1 0:50 / / rw - ext4 /dev/sda1 rw", f"37 36 0:51 / {os.path.realpath(work_dir)} rw - zfs none rw"]
+    memory_left(10.1 * MiB, limited=True, kills_writers=True)
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
+    assert run_main(["write"], process_count=8, file_size=MiB, directory=[str(work_dir), str(second)])["process_count"] == 5

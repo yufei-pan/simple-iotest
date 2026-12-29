@@ -115,6 +115,39 @@ def test_a_verified_read_reports_the_files_that_it_had_no_room_to_check(run_main
         assert iotest_mod.total_failed_ops(result) == 0
 
 
+@pytest.mark.parametrize("process_count", [3, 8])
+def test_with_verify_a_read_has_as_many_processes_as_the_write(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers,
+                                                              process_count):
+    # there is room for three that write, or read, and with the files that wait for the disk, or what a run takes once, for two that
+    # write: with two the read would look for files that were never written, or, where three wrote, pass over the last one's
+    memory_left(4.2 * 2**20, limited=True, kills_writers=True)
+    monkeypatch.setattr(iotest_mod, "shared_memory", lambda: 2**20)
+    options = dict(process_count=process_count, file_size=2**20)
+    assert run_main(["write"], **options)["process_count"] == 1
+    for mode in ("write", "read"):
+        result = run_main([mode], verify=True, **options)
+        assert result["process_count"] == 3 and iotest_mod.total_failed_ops(result) == 0
+    path = work_dir / "0002" / "temp_1.bin"
+    path.unlink()
+    path.parent.rmdir()
+    assert run_main(["read"], verify=True, **options)["failedOps"]["read"] == [f"{path} is missing or not 1048576 bytes"]
+
+
+@pytest.mark.parametrize("modes,process_count,kills_writers,safe", [
+    (["write"], 8, True, 2), (["write"], 3, True, 2), (["read", "write"], 8, True, 2),
+    # so many are safe; a read writes nothing; Linux waits for the disk
+    (["write"], 2, True, None), (["read"], 8, True, None), (["write"], 8, False, None)])
+def test_a_verified_write_says_with_how_many_processes_none_is_killed(run_main, iotest_mod, monkeypatch, memory_left, bare_workers, rec_tl,
+                                                                      modes, process_count, kills_writers, safe):
+    # what a run takes once would leave room for three, but is no reason for the line
+    memory_left(5 * 2**20, limited=True, kills_writers=kills_writers)
+    monkeypatch.setattr(iotest_mod, "shared_memory", lambda: 2**19)
+    result = run_main(modes, process_count=process_count, file_size=2**20, verify=True, tl=rec_tl)
+    assert result["process_count"] == min(process_count, 4)
+    said = [m for m in rec_tl.printed if "this Linux may kill a process" in m]
+    assert len(said) == (safe is not None) and all(f"give -pc {safe}, and the same to any later read of files that it leaves" in m for m in said)
+
+
 def test_a_verified_read_of_a_damaged_file_needs_no_free_space(run_main, iotest_mod, work_dir, monkeypatch):
     run_main(["write"], verify=True)
     (work_dir / "0000" / "temp_1.bin").unlink()

@@ -65,3 +65,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: `iotest -S -nl` exited 1 without a word, on the console or in a log, and from a job script nobody could tell a full disk from a mistyped path.
 - Original design was wrong because: `-S` was meant for the reports and progress of runs that go well, and was built as "print nothing"; the log was to hold the rest, and another option turns the log off.
 - Lesson: decide for errors apart from everything else where they go, and let no combination of options close every way out.
+
+## 2026-12-28 iotest 3.76.0: a number that a second run goes by does not change for the first alone
+- Changed: under a memory limit, on a Linux that kills a process there sooner than it waits for the disk, a run that writes starts fewer processes. One with `--verify` starts as many as before, and says which `-pc` is safe.
+- Why we had to change: the first build lowered every run that writes. A later `--verify read` goes by that number too: it looks for the files of as many processes as it has room for itself, and now called files missing that had never been written. Four forms, none released, were to tell it how many had written: two inferred it, from what a write has room for now and from which files are left, and two recorded it in the files. Each took some other state for the wrong one, at worst a lost file for one never written (exit 0), and each mend of one made the next.
+- Original design was wrong because: it took the number of processes for a matter of one run. With `--verify` it is half of an agreement between two, which may be days, hosts and versions apart, and nothing on the disk holds the other half.
+- Lesson: before a number, a name or a size changes, ask which other run, host or version goes by it. Where one does, change it for both or for neither. To leave that case as it was, with a line that names the way out, ended what five rounds of mends had not.

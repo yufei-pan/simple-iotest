@@ -282,7 +282,8 @@ def test_a_run_has_as_many_processes_as_the_limit_on_open_files_has_room_for(tmp
     proc = run(100, 60, "write", "read")
     assert proc.returncode == 0 and "Traceback" not in proc.stdout, proc.stdout
     line, = [line for line in proc.stdout.splitlines() if "ulimit" in line]
-    fitting = int(re.search(r"room for (\d+) processes, not 60: reducing the number of processes to \1\. Raise the hard limit", line).group(1))
+    # not 60 where the memory has lowered the count already, as under a limit of 400 MB
+    fitting = int(re.search(r"room for (\d+) processes, not \d+: reducing the number of processes to \1\. Raise the hard limit", line).group(1))
     assert fitting >= 25 and len(list(work.iterdir())) == fitting
 
 

@@ -93,12 +93,15 @@ def spy_processes(iotest_mod, monkeypatch):
 def memory_left(iotest_mod, monkeypatch):
     # what a run finds of memory and swap, whatever the machine or its container has. The pause of the warning is skipped:
     # returned are the main process's sleeps. Forked workers sleep as ever: one that did not would spin at its start barrier
-    def _left(memory, swap=0, limited=False):
+    def _left(memory, swap=0, limited=False, kills_writers=False):
         monkeypatch.setattr(iotest_mod, "available_memory", lambda mountinfo_lines: (int(memory), int(swap), limited))
+        monkeypatch.setattr(iotest_mod, "limit_kills_writers", lambda: kills_writers, raising=False)
         monkeypatch.setattr(iotest_mod.time, "sleep", lambda s: sleeps.append(s) if os.getpid() == own_pid else real_sleep(s))
         return sleeps
 
     sleeps, own_pid, real_sleep = [], os.getpid(), time.sleep
+    # what is there for the workers: without what a run takes once
+    monkeypatch.setattr(iotest_mod, "shared_memory", lambda: 0, raising=False)
     # as on a disk, also where tmp_path is on a tmpfs, whose files count as memory
     monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: [])
     return _left
