@@ -422,7 +422,7 @@ def test_a_run_counts_what_it_takes_once(iotest_mod, monkeypatch, method, most):
     assert iotest_mod.shared_memory() == most * MiB
 
 
-def test_what_a_run_takes_once_leaves_less_for_its_workers(run_main, iotest_mod, monkeypatch, memory_left):
+def test_what_a_run_takes_once_leaves_less_for_its_workers(run_main, iotest_mod, monkeypatch, memory_left, bare_workers):
     memory_left(40 * MiB + 2.5 * iotest_mod.memory_per_process(["write"], 1024, 1))
     monkeypatch.setattr(iotest_mod, "shared_memory", lambda: 40 * MiB, raising=False)
     assert run_main(["write"], process_count=6)["process_count"] == 2
@@ -838,3 +838,28 @@ def test_index_only_run_is_not_cut_for_buffers_it_never_holds(run_main, iotest_m
     memory_left(int(4 * per_process) + 1)
     result = run_main(["index"], process_count=4, file_count=10, file_size=64 * MiB)
     assert result["process_count"] == 4
+
+
+@pytest.mark.parametrize("modes,files_there,memory,process_count", [
+    # the layout pass writes every file, and they wait as any other write does
+    (["read"], 0, 10.1, 5),
+    # comprehensive writes too, and its files are not laid out before
+    (["comprehensive"], 0, 10.1, 3),
+    # nothing is written: the margin of a fifth stays
+    (["read"], 8, 9, 7),
+])
+def test_who_writes_under_a_limit(run_main, work_dir, memory_left, bare_workers, modes, files_there, memory, process_count):
+    if files_there:
+        run_main(["write"], process_count=files_there, file_size=MiB)
+    memory_left(memory * MiB, limited=True, kills_writers=True)
+    assert run_main(modes, process_count=8, file_size=MiB)["process_count"] == process_count
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="parses Linux /proc/self/mountinfo with POSIX paths")
+def test_one_directory_in_the_page_cache_is_enough(run_main, iotest_mod, work_dir, monkeypatch, memory_left, bare_workers):
+    second = work_dir.parent / "second"
+    second.mkdir()
+    lines = ["36 1 0:50 / / rw - ext4 /dev/sda1 rw", f"37 36 0:51 / {os.path.realpath(work_dir)} rw - zfs none rw"]
+    memory_left(10.1 * MiB, limited=True, kills_writers=True)
+    monkeypatch.setattr(iotest_mod, "read_mountinfo", lambda: lines)
+    assert run_main(["write"], process_count=8, file_size=MiB, directory=[str(work_dir), str(second)])["process_count"] == 5
